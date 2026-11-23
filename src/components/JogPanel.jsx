@@ -3,6 +3,7 @@ import "./JogPanel.css";
 import { jogRel } from "../lib/motion/gcode.js";
 import { toast, showConfirm } from "../lib/toast.js";
 import { firmwareCommands } from "../lib/machine/firmwareCommands.js";
+import { runSoftJogHoming } from "../lib/machine/softHoming.js";
 
 export default function JogPanel({
     machinePosition,
@@ -67,23 +68,25 @@ export default function JogPanel({
     const handleHomeClick = async () => {
         if (!isConnected) return toast.warning("Please connect to machine first!");
         if (isBusy) return;
-        if (!await showConfirm("Home all axes? Ensure area is clear.")) return;
+        if (!await showConfirm("Run Soft-Jog Homing & Pull-Off on all axes? Ensure needle path is clear.")) return;
 
         setIsBusy(true);
         window.pauseSerialPolling = true;
         try {
-            if (window.serial && window.serial.writeLine) {
-                // Ensure absolute positioning
-                await window.serial.writeLine("G90");
-                await window.serial.writeLine(firmwareCommands.home);
-            }
+            await runSoftJogHoming({
+                onLog: (msg) => {
+                    console.log(msg);
+                }
+            });
+            toast.success("Homing Complete! Origin set to (0,0,0) with 10mm pull-off.");
+            window.dispatchEvent(new CustomEvent('serial:homing-complete'));
+            window.dispatchEvent(new CustomEvent('machine:homed'));
         } catch (e) {
-            console.error("Home failed:", e);
+            console.error("Soft homing failed:", e);
+            toast.error("Homing failed: " + (e.message || e));
         } finally {
             setIsBusy(false);
-            setTimeout(() => {
-                window.pauseSerialPolling = false;
-            }, 15000); // Homing takes a long time
+            window.pauseSerialPolling = false;
         }
     };
 
@@ -174,3 +177,4 @@ export default function JogPanel({
         </div>
     );
 }
+

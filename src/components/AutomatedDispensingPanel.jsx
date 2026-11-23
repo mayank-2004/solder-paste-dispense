@@ -99,6 +99,7 @@ export default function AutomatedDispensingPanel({
   isConnected = false,
   isHomed = false,
   machinePosition = { x: 0, y: 0, z: 0 },
+  jobStatistics,
   panelBoards = [],
   panelXf = null,
   toolOffset = { dx: 0, dy: 0 },
@@ -1012,6 +1013,26 @@ export default function AutomatedDispensingPanel({
       setCurrentPadInfo(null);
       window.dispatchEvent(new CustomEvent('machine:homed')); // machine is at known position
       toast.success('Dispensing job completed successfully!');
+
+      if (jobStatistics) {
+        const historyRecord = {
+          id: Date.now().toString(),
+          timestamp: new Date().toISOString(),
+          name: boardOutline?.name || 'Untitled Job',
+          totalPads: jobStatistics.totalPads,
+          cycleTimeSec: jobStatistics.estimatedTimeSeconds || (jobStatistics.estimatedTime * 60) || 0,
+          pathLength: jobStatistics.totalDistance
+        };
+        try {
+          const existing = JSON.parse(localStorage.getItem('jobHistory') || '[]');
+          existing.push(historyRecord);
+          if (existing.length > 500) existing.splice(0, existing.length - 500); // keep last 500
+          localStorage.setItem('jobHistory', JSON.stringify(existing));
+          console.log('[LocalStorage] Job saved to history.');
+        } catch(e) {
+          console.error('Failed to save job to local storage', e);
+        }
+      }
 
       // Nozzle health check — fires after SPC data is persisted to localStorage
       {

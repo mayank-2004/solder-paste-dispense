@@ -158,25 +158,23 @@ Continuous Bead Dispensing Speed: 500 mm/min (8.3 mm/s) — (Speed it drags the 
 
 
 
-TOP - BOTTOM side of PCB issue resolved below -
+To proceed and get those 45% values into the app while keeping your hardware setup, you have three paths forward. You need to choose which one you are most comfortable with:
 
-If your specific PCB design software (EDA) is exporting the bottom layer Gerber so that the origin (0,0) is mirrored and placed at the bottom-right corner, then the raw values work like this:
+Path 1: The Software Estimate (No hardware changes needed)
+Instead of asking GRBL to read a physical sensor, we let the React App (Pi Zero) calculate the math.
 
-The Raw Coordinate Values:
-Because your Gerber file's origin is at the bottom-right, the raw X coordinates the app reads are the exact distance from the right edge of the board.
+How it works: You tell the app "The tank is 100% full." Every time the app sends the GRBL command to dispense a dot of paste, the app subtracts 0.5% from its own internal counter.
+Pros: You don't have to change any firmware or wiring. The UI gauges work perfectly and smoothly count down based on machine usage.
+Cons: It's an estimate. If the tank leaks while the machine is off, the app won't know.
+Path 2: Modify the GRBL Source Code (Custom Firmware)
+If you must have a physical analog sensor reading the actual tank, you have to edit the GRBL C++ code yourself before flashing it to your board.
 
-For example, if a pad is 10mm away from the right edge of the board, the raw value in the app is exactly x: 10.
-Why this is causing the machine bug:
-This explains exactly why your machine is starting in the wrong spot!
+How it works: You open the GRBL source code (specifically report.c), and you write a few lines of C++ to read the analog voltage on pin A6/A7. You then modify the print statement to include that math in the status string, so GRBL outputs: <Idle|MPos:0,0,0|Flux:45>
+Pros: You get real, live hardware values through the USB cable.
+Cons: You are now maintaining a custom, hacked version of GRBL.
+Path 3: Wire the Sensor directly to the Pi Zero (Bypassing GRBL)
+Since you are using a Raspberry Pi Zero 2W as your main brain, you don't actually need GRBL to read the sensors!
 
-Your raw bottom-side data says x: 10 (meaning 10mm from the right corner).
-The G-Code generator just reads x: 10 and sends it to the machine.
-The machine's physical origin is still on the left, so it drives to 10mm from the left corner!
-The Solution:
-Because your Gerber file is already mirrored, the G-Code generator needs to translate those bottom-right coordinates into bottom-left coordinates so the machine understands them.
-
-All we have to do is add this rule to the G-Code generator for the bottom side: Machine_X = Board_Width - Raw_Gerber_X
-
-If your board is 100mm wide, and the raw pad is at 10 (from the right), the machine will calculate 100 - 10 = 90. The machine will drive to X=90 (from the left), and it will hit the pad perfectly!
-
-Does this match the behavior of your Gerber files? If so, we can easily add this math to the G-code generator.
+How it works: You wire the Flux analog sensor directly into the GPIO pins on the Raspberry Pi Zero (using a cheap I2C ADC chip, since the Pi has no native analog pins). You write a tiny Python script on the Pi that constantly reads the sensor and sends the 45% value straight into the React app.
+Pros: Standard GRBL is left completely alone to handle motion. The Pi Zero handles the complex sensor math perfectly.
+Cons: Requires a tiny bit of extra wiring to the Pi Zero's header pins.

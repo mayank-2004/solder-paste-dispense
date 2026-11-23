@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "../lib/toast.js";
 import { firmwareCommands } from '../lib/machine/firmwareCommands.js';
+import { runSoftJogHoming } from '../lib/machine/softHoming.js';
 import "./SerialPanel.css";
 
 export default function SerialPanel({
@@ -13,21 +14,23 @@ export default function SerialPanel({
 }) {
   const [ports, setPorts] = useState([]);
   const [path, setPath] = useState('');
-  const [baud, setBaud] = useState(250000);
+  const [baud, setBaud] = useState(115200);
   const consoleEndRef = useRef(null);
   const [consoleLines, setConsoleLines] = useState([]);
   const [isHoming, setIsHoming] = useState(false);
+  const isHomingRef = useRef(false);
+  useEffect(() => { isHomingRef.current = isHoming; }, [isHoming]);
 
   const inputRef = useRef(null);
   const mPosRef = useRef(machinePosition);
   const hasReceivedPosRef = useRef(false);
   const hasConnectedOnceRef = useRef(false);
-  const marlinBootCbRef = useRef(null);
+  
   const statusQueryIntervalRef = useRef(null); // M114 polling interval
-  const bootToastIdRef = useRef(null);         // holds the waiting-for-boot toast ID
-  const bootFallbackRef = useRef(null);        // setTimeout handle — cleared on disconnect
+           // holds the waiting-for-boot toast ID
+          // setTimeout handle — cleared on disconnect
   const awaitingOkRef = useRef(null);          // one-shot callback fired on next Marlin 'ok'
-  const lateHomingCbRef = useRef(null);        // recovery callback for late 'start' signals
+          // recovery callback for late 'start' signals
 
   // Auto-reconnect state
   const isIntentionalDisconnectRef = useRef(false); // true when operator clicks Disconnect
@@ -72,7 +75,7 @@ export default function SerialPanel({
       if (statusQueryIntervalRef.current) { clearInterval(statusQueryIntervalRef.current); statusQueryIntervalRef.current = null; }
       setIsHoming(false);
       hasReceivedPosRef.current = false;
-      marlinBootCbRef.current = null;  // cancel any pending boot detection
+        // cancel any pending boot detection
       window.pauseSerialPolling = false;
       const handler = onDisconnectRef.current;
       if (handler) handler();
@@ -115,7 +118,7 @@ export default function SerialPanel({
         y = parseFloat(marlinMatch[2]);
         z = parseFloat(marlinMatch[3]);
       } else {
-        const grblMatch = trimmed.match(/MPos:([-\d.]+),([-\d.]+),([-\d.]+)/);
+        const grblMatch = trimmed.match(/(?:MPos|WPos):([-\d.]+),([-\d.]+),([-\d.]+)/);
         if (grblMatch) {
           x = parseFloat(grblMatch[1]);
           y = parseFloat(grblMatch[2]);
@@ -135,26 +138,24 @@ export default function SerialPanel({
         ));
       }
 
-      // ── Boot detection — same pattern as glue dispensing app ───────────────
-      if (marlinBootCbRef.current) {
-        const isReady = /\bstart\b/i.test(trimmed)
-          || /marlin/i.test(trimmed)
-          || /^ok\b/i.test(trimmed);
-        if (isReady) {
-          const cb = marlinBootCbRef.current;
-          marlinBootCbRef.current = null;
-          cb();
+      
+      // Handle GRBL Alarms
+      if (/^ALARM:/i.test(trimmed)) {
+        if (isHomingRef.current) {
+          // Normal expected event during soft-jog homing when limit switch is contacted
+          console.log("[Homing] Switch contact alarm received (tackled by soft homing):", trimmed);
+        } else if (awaitingOkRef.current) {
+          console.error("GRBL Alarm during homing:", trimmed);
+          awaitingOkRef.current = null;
+          setIsHoming(false);
+          toast.error("Operation Failed: " + trimmed);
+          window.dispatchEvent(new CustomEvent("serial:homing-failed"));
+        } else {
+          toast.error("GRBL " + trimmed);
         }
-      } else if (/\bstart\b/i.test(trimmed) && lateHomingCbRef.current) {
-        // Recovery path: 'start' arrived AFTER the 12s fallback fired (e.g. 6 min clone bootloader delay).
-        // The earlier G28 was swallowed by the bootloader; re-home now that Marlin is alive.
-        console.log('[Boot] Late "start" detected — re-triggering homing');
-        const fn = lateHomingCbRef.current;
-        lateHomingCbRef.current = null;
-        fn(true); // isLateRecovery = true
       }
 
-      // ── Homing ok-waiter (G28 / M400 completion) ────────────────────
+      // Homing ok-waiter
       if (awaitingOkRef.current && /^ok\b/i.test(trimmed)) {
         const cb = awaitingOkRef.current;
         awaitingOkRef.current = null;
@@ -177,8 +178,7 @@ export default function SerialPanel({
   }, []);
 
   // ── Connection logic ─────────────────────────────────────────────────────────
-
-  const connectTo = async (targetPath, targetBaud) => {
+    const connectTo = async (targetPath, targetBaud) => {
     if (!targetPath) return toast.warning("Select a serial port first.");
     try {
       hasReceivedPosRef.current = false;
@@ -189,106 +189,66 @@ export default function SerialPanel({
 
       const isReconnect = hasConnectedOnceRef.current;
       if (!isReconnect) hasConnectedOnceRef.current = true;
-      // Inject a visible diagnostic marker into the console
-      // (Removed hardcoded console line for Port Opened)
 
-      // Show waiting toast
-      if (bootToastIdRef.current) toast.dismiss(bootToastIdRef.current);
-      bootToastIdRef.current = toast.info(
-        <span>Waiting for board<span className="loading-dots"></span></span>,
-        { sticky: true }
-      );
+      
+      toast.success("Connected!");
 
-      // ── Dynamic Boot Detection (identical pattern to glue dispensing app) ────────
-      // Arduino resets on USB connect (DTR). Wait for Marlin's "start" / version / "ok".
-      // Falls back to 12 s if no boot message received (same as glue app). 
-      let bootHandled = false;
+      // ESP32 GRBL takes 3-4 s to boot after DTR reset. We wait up to 6 s for the
+      // firmware welcome banner ("Grbl" / "FluidNC" / "GRBL") to arrive before
+      // homing begins. This prevents commands being sent before the controller is ready.
+      await new Promise((resolve) => {
+        const banner = /grbl|fluidnc/i;
+        let resolved = false;
+        const unsub = window.serial.onData((line) => {
+          if (!resolved && banner.test(line)) {
+            resolved = true;
+            unsub();
+            clearTimeout(timer);
+            setTimeout(resolve, 300); // small extra settle time after banner
+          }
+        });
+        // Fallback: if banner never arrives in 6 s, proceed anyway
+        const timer = setTimeout(() => {
+          if (!resolved) { resolved = true; try { unsub(); } catch {} resolve(); }
+        }, 6000);
+      });
 
-      const onMarlinReady = async (isLateRecovery = false) => {
-        if (bootHandled && !isLateRecovery) return;
-        bootHandled = true;
-        // clearTimeout(bootFallback);          // cancel the 12s fallback
+      setIsHoming(true);
+      window.pauseSerialPolling = true; // ensure background polling is paused during homing
 
-        if (bootToastIdRef.current) {
-          toast.dismiss(bootToastIdRef.current);
-          bootToastIdRef.current = null;
-        }
+      try {
+        await runSoftJogHoming({
+          onLog: (msg, isInfo) => {
+            const ts = new Date().toLocaleTimeString();
+            setConsoleLines(prev => [...prev, {
+              text: `[${ts}] ${msg}`,
+              dim: false,
+              info: isInfo
+            }].slice(-500));
+          }
+        });
 
-        console.log('[Boot] Marlin ready — starting homing sequence');
-        // Start M114 polling first (same as glue app), then pause during G28
+        window.pauseSerialPolling = false;
+        hasReceivedPosRef.current = true;
+        setIsHoming(false);
+        toast.success('Homing Complete! Origin set to (0,0,0) with 10mm pull-off.');
+        if (onHomingCompleteRef.current) onHomingCompleteRef.current();
+        window.dispatchEvent(new CustomEvent('serial:homing-complete'));
+        window.dispatchEvent(new CustomEvent('machine:homed'));
         startStatusQuery();
-        await new Promise(r => setTimeout(r, 500));
-
-        try {
-          setIsHoming(true);
-          // (Removed hardcoded console line for Sending G28 Auto-Home)
-          window.pauseSerialPolling = true;
-          // Wait 3 seconds to allow stepper drivers and Marlin to fully stabilize 
-          // after the bootloader reset before blasting movement commands.
-          await new Promise(r => setTimeout(r, 3000));
-          
-          setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Starting Auto-Home...`].slice(-500));
-          await window.serial.writeLine(firmwareCommands.setAbsolute);
-          await window.serial.writeLine(firmwareCommands.home);
-          await window.serial.writeLine('M400');
-          
-          // ── Wait for home completion via awaitingOkRef (same as glue app) ──────
-          const homingTimeout = setTimeout(() => {
-            awaitingOkRef.current = null;
-            window.pauseSerialPolling = false;
-            setConsoleLines((prev) => [...prev, {
-              text: `[${new Date().toLocaleTimeString()}] Homing timed out after 120s!`,
-              dim: false, info: true
-            }]);
-            setIsHoming(false);
-            if (onHomingCompleteRef.current) onHomingCompleteRef.current();
-            window.dispatchEvent(new CustomEvent('serial:homing-complete'));
-            window.dispatchEvent(new CustomEvent('machine:homed'));
-          }, 120000);
-
-          let okPhase = 0;
-          const resolveHoming = () => {
-            okPhase++;
-            if (okPhase < 2) {
-              awaitingOkRef.current = resolveHoming; // wait for second ok (M400)
-            } else {
-              clearTimeout(homingTimeout);
-              window.pauseSerialPolling = false;
-              setConsoleLines((prev) => [...prev, {
-                text: `[${new Date().toLocaleTimeString()}] Homing Complete!`,
-                dim: false, info: true
-              }]);
-              toast.success('Machine is ready!');
-              setIsHoming(false);
-              if (onHomingCompleteRef.current) onHomingCompleteRef.current();
-              window.dispatchEvent(new CustomEvent('serial:homing-complete'));
-              window.dispatchEvent(new CustomEvent('machine:homed'));
-            }
-          };
-          awaitingOkRef.current = resolveHoming;
-        } catch (e) {
-          console.error('[Homing]', e);
-          window.pauseSerialPolling = false;
-          setIsHoming(false);
-        }
-      };
-
-      marlinBootCbRef.current = onMarlinReady;
-      lateHomingCbRef.current = onMarlinReady;
-
-      // 12s fallback — same timeout as glue dispensing app
-      // If no boot signal arrives in 12s, proceed anyway (board may already be running Marlin)
-      // const bootFallback = setTimeout(() => {
-      //   bootFallbackRef.current = null;
-      //   if (!bootHandled) {
-      //     console.warn('[Boot] No Marlin boot signal in 12 s — using fallback timing');
-      //     marlinBootCbRef.current = null;
-      //     // Note: we do NOT clear lateHomingCbRef here! We leave it active so if "start" 
-      //     // arrives 6 minutes later due to clone bootloader, it can re-trigger homing.
-      //     onMarlinReady();
-      //   }
-      // }, 12000);
-      // bootFallbackRef.current = bootFallback; // store handle so disconnect can cancel it
+      } catch (homeErr) {
+        console.error('[SoftHoming]', homeErr);
+        window.pauseSerialPolling = false;
+        setIsHoming(false);
+        const ts = new Date().toLocaleTimeString();
+        setConsoleLines(prev => [...prev, {
+          text: `[${ts}] [ERROR] ${homeErr.message || homeErr}`,
+          dim: false,
+          info: false
+        }].slice(-500));
+        toast.error(`Homing failed: ${homeErr.message || homeErr}`);
+        startStatusQuery();
+      }
     } catch (e) {
       console.error('[Connect]', e); 
       toast.error(`Connect failed: ${e?.message || e}`);
@@ -309,22 +269,14 @@ export default function SerialPanel({
     stopStatusQuery();
     try { await window.serial.close(); } catch { }
     setIsHoming(false);
-    marlinBootCbRef.current = null;
+    
     awaitingOkRef.current = null;
-    lateHomingCbRef.current = null;
-    clearTimeout(bootFallbackRef.current);
-    bootFallbackRef.current = null;
-    if (bootToastIdRef.current) {
-      toast.dismiss(bootToastIdRef.current);
-      bootToastIdRef.current = null;
-    }
     window.pauseSerialPolling = false;
     if (onDisconnectRef.current) onDisconnectRef.current();
   };
 
 
   // ── M114 status polling ──────────────────────────────────────────────────────
-
   const stopStatusQuery = () => {
     if (statusQueryIntervalRef.current) {
       clearInterval(statusQueryIntervalRef.current);
@@ -422,31 +374,38 @@ export default function SerialPanel({
         </div>
       </div>
 
-      <div className="flex-row" style={{ marginTop: 8, paddingBottom: 16, borderBottom: '1px solid #444', flexWrap: 'wrap', gap: '8px' }}>
+      <div className="flex-row" style={{ marginTop: 8, paddingBottom: 12, borderBottom: '1px solid #444', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
         <button className="btn secondary" onClick={refresh} disabled={isConnected}>Refresh</button>
 
-        <select value={baud} onChange={e => setBaud(Number(e.target.value))} style={{ width: 100 }} disabled={isConnected}>
+        <select value={baud} onChange={e => setBaud(Number(e.target.value))} style={{ width: 90 }} disabled={isConnected}>
           <option value={115200}>115200</option>
-          <option value={250000}>250000</option>
           <option value={57600}>57600</option>
+          <option value={38400}>38400</option>
+          <option value={19200}>19200</option>
           <option value={9600}>9600</option>
         </select>
 
-        <select value={path} onChange={e => setPath(e.target.value)} style={{ minWidth: 220, flex: 1 }} disabled={isConnected}>
+        <select 
+          value={path} 
+          onChange={e => setPath(e.target.value)} 
+          style={{ minWidth: 140, maxWidth: 260, flex: '1 1 160px', overflow: 'hidden', textOverflow: 'ellipsis' }} 
+          disabled={isConnected}
+        >
           {ports.length === 0
             ? <option value="">(no serial ports found)</option>
-            : ports.map(p => (
-              <option key={p.path} value={p.path}>{p.friendly || p.path}</option>
-            ))
+            : ports.map(p => {
+              const label = p.manufacturer ? `${p.path} (${p.manufacturer})` : (p.friendly || p.path);
+              return <option key={p.path} value={p.path}>{label}</option>;
+            })
           }
         </select>
 
         {isConnected
           ? <button className="btn secondary" onClick={disconnect}>Disconnect</button>
-          : <button className="btn" onClick={connect} disabled={!path}>Connect</button>
+          : <button className="btn primary" onClick={connect} disabled={!path}>Connect</button>
         }
 
-        <label className="btn">
+        <label className="btn secondary" style={{ fontSize: '0.8em', padding: '6px 10px' }}>
           Send file
           <input type="file" accept=".gcode,.nc,.txt" style={{ display: 'none' }} onChange={sendFile} disabled={!isConnected} />
         </label>
@@ -497,3 +456,10 @@ export default function SerialPanel({
     </div>
   );
 }
+
+
+
+
+
+
+

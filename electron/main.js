@@ -9,19 +9,17 @@ let win;
 let serial = { port: null, parser: null };
 let intentionalClose = false;   // flag to distinguish programmatic close from cable pull
 let lastConnectedPath = null;   // path of the most recently opened port
-let lastConnectedBaud = 250000; // baud rate used when last opened
+let lastConnectedBaud = 115200; // baud rate used when last opened
 let portWatcherTimer = null;    // setInterval handle for reappearance polling
 let keepAliveTimer = null;      // setInterval handle for USB keepalive pings
 
 async function sendHaltCommands(port, forceEmergency = false) {
   if (!port || !port.isOpen) return;
   return new Promise((resolve) => {
-    // \x18 (Grbl reset), ! (Grbl feedhold), M410 (Marlin quickstop)
-    let payload = '\x18!\r\nM410\r\n';
-    if (forceEmergency) {
-      payload += 'M112\r\n'; // Marlin emergency stop (locks CPU, safe for app exit)
-    }
-    port.write(payload, () => {
+    // \x85 = GRBL real-time Jog Cancel, ! = Feed Hold, \x18 = Soft Reset
+    // These are GRBL-only real-time bytes — no Marlin M-codes which cause error:20 on GRBL-ESP32
+    const payload = '\x85!\x18';
+    port.write(Buffer.from(payload, 'latin1'), () => {
       port.drain(() => {
         setTimeout(resolve, 50);
       });
@@ -35,13 +33,7 @@ function stopKeepAlive() {
 
 function startKeepAlive() {
   stopKeepAlive();
-  keepAliveTimer = setInterval(() => {
-    if (serial.port?.isOpen) {
-      serial.port.write('\n', () => {}); // empty newline — Marlin ignores it, prevents Windows USB suspend
-    } else {
-      stopKeepAlive();
-    }
-  }, 30000); // every 30 s
+  // Keepalive disabled for GRBL controllers to prevent newline '\n' from aborting active $J jogs
 }
 
 function stopPortWatcher() {
@@ -134,8 +126,11 @@ function stopVisionServer() {
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 1400,
-    height: 900,
+    width: 1024,
+    height: 600,
+    minWidth: 800,
+    minHeight: 480,
+    autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -143,9 +138,14 @@ function createWindow() {
     }
   });
 
+  win.setMenuBarVisibility(false);
+  win.maximize();
+
   if (isDev) {
     win.loadURL('http://localhost:5173');
-    win.webContents.openDevTools({ mode: 'detach' });
+    if (process.env.DEVTOOLS === '1') {
+      win.webContents.openDevTools({ mode: 'detach' });
+    }
   } else {
     win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
@@ -220,7 +220,7 @@ ipcMain.handle('serial:list', async () => {
   }
 });
 
-ipcMain.handle('serial:open', async (e, { path: portPath, baudRate = 250000 }) => {
+ipcMain.handle('serial:open', async (e, { path: portPath, baudRate = 115200 }) => {
   if (!portPath || typeof portPath !== 'string') {
     throw new Error('No serial "path" provided. Pick a port before connecting.');
   }
@@ -309,9 +309,39 @@ ipcMain.handle('serial:halt', async () => {
   return true;
 });
 
+ipcMain.handle('serial:writeRaw', async (e, data) => {
+  if (!serial.port) throw new Error('Not connected');
+  return new Promise((resolve, reject) => {
+    let buf;
+    if (Buffer.isBuffer(data)) {
+      buf = data;
+    } else if (typeof data === 'number') {
+      buf = Buffer.from([data]);
+    } else if (typeof data === 'string') {
+      buf = Buffer.from(data, 'latin1');
+    } else {
+      buf = Buffer.from(data);
+    }
+    serial.port.write(buf, (err) => {
+      if (err) reject(err); else resolve(true);
+    });
+  });
+});
+
 ipcMain.handle('serial:writeLine', async (e, line) => {
   if (!serial.port) throw new Error('Not connected');
-  const sanitized = String(line).trim();
+  const str = String(line);
+  const trimmed = str.trim();
+  // Real-time GRBL commands sent without newline:
+  // '?' (0x3F), '\x85' (0x85 Jog Cancel), '\x18' (0x18 Soft Reset), '!' (Feed Hold), '~' (Cycle Start), '\x90'..'\x94'
+  if (trimmed === '?' || trimmed === '\x85' || trimmed === '\x18' || trimmed === '!' || trimmed === '~' || (str.length === 1 && str.charCodeAt(0) >= 0x80)) {
+    return new Promise((resolve, reject) => {
+      serial.port.write(Buffer.from(trimmed || str, 'latin1'), (err) => {
+        if (err) reject(err); else resolve(true);
+      });
+    });
+  }
+  const sanitized = str.trim();
   return new Promise((resolve, reject) => {
     const payload = sanitized + '\r\n';
     serial.port.write(payload, (err) => {
@@ -406,6 +436,56 @@ function runCmd(cmd) {
 // --- Wi-Fi (nmcli) ---
 
 // Returns list of visible Wi-Fi networks: [{ ssid, signal, security, active }]
+  // -------- Job History Database IPC --------
+  const DB_FILE = path.join(app.getPath('userData'), 'jobHistory.json');
+
+  ipcMain.handle('db:getHistory', async () => {
+    try {
+      if (!fs.existsSync(DB_FILE)) return { ok: true, data: [] };
+      const content = fs.readFileSync(DB_FILE, 'utf8');
+      return { ok: true, data: JSON.parse(content) };
+    } catch (err) {
+      console.error('db:getHistory failed', err);
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('db:saveJob', async (e, jobData) => {
+    try {
+      let history = [];
+      if (fs.existsSync(DB_FILE)) {
+        history = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+      }
+      
+      const newRecord = {
+        id: Date.now().toString(),
+        timestamp: new Date().toISOString(),
+        ...jobData
+      };
+      
+      history.push(newRecord);
+      
+      if (history.length > 1000) {
+        history = history.slice(history.length - 1000);
+      }
+
+      fs.writeFileSync(DB_FILE, JSON.stringify(history, null, 2), 'utf8');
+      return { ok: true, record: newRecord };
+    } catch (err) {
+      console.error('db:saveJob failed', err);
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('db:clearHistory', async () => {
+    try {
+      if (fs.existsSync(DB_FILE)) fs.unlinkSync(DB_FILE);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
 ipcMain.handle('network:scanWifi', async () => {
   const r = await runCmd('nmcli -t -f SSID,SIGNAL,SECURITY,ACTIVE device wifi list');
   if (!r.ok) return r;

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import './OperatorDashboard.css';
 
 export default function OperatorDashboard({
@@ -18,9 +18,24 @@ export default function OperatorDashboard({
   machinePos,
   safetyManager,
   jobStatistics,
-  maintenanceManager
+  maintenanceManager,
+  jobHistory = []
 }) {
   const [view, setView] = useState('OVERVIEW'); // 'OVERVIEW', 'SUCCESS_FAILURE', 'ANALYTICS'
+
+  // Take up to the last 7 runs from our database
+  const recentRuns = jobHistory.slice(-7);
+  const maxDuration = Math.max(10, ...recentRuns.map(r => parseFloat(r.jobDurationSec) || 0));
+  const bars = Array.from({ length: 7 }).map((_, i) => {
+    const runIndex = recentRuns.length - 7 + i;
+    if (runIndex < 0) return null;
+    const run = recentRuns[runIndex];
+    return {
+      label: `R${jobHistory.length - recentRuns.length + runIndex + 1}`,
+      duration: parseFloat(run.jobDurationSec) || 0,
+      height: Math.max(5, ((parseFloat(run.jobDurationSec) || 0) / maxDuration) * 100)
+    };
+  });
 
   // --- Real-time Derived State ---
 
@@ -68,7 +83,7 @@ export default function OperatorDashboard({
   const motionState = motionConfig?.activeProfile?.name || "Rapid";
   const motionSpeed = motionConfig?.activeProfile?.maxVelocity || 150;
   const totalPads = jobStatistics?.totalPads || "-";
-  
+
   // Format the time properly
   let cycleTimeDisplay = "-";
   if (jobStatistics) {
@@ -120,7 +135,7 @@ export default function OperatorDashboard({
       <div className="header-top">
         <div>
           <div className="dashboard-breadcrumbs">CONTROL ROOM / OVERVIEW</div>
-          <h1>System Metrics Dashboard</h1>
+          <h1>Machine Dashboard</h1>
           <p className="subtitle">Real-time telemetry and status values synchronized directly with physical hardware.</p>
         </div>
         <div className="metric-card" style={{ width: '250px', flexDirection: 'row', alignItems: 'center', gap: '12px', padding: '12px 16px', borderTop: 'none' }}>
@@ -223,7 +238,7 @@ export default function OperatorDashboard({
             topAccent="border-top-blue"
           />
 
-          <MetricCard 
+          <MetricCard
             title="PRODUCTION COUNT"
             value={totalPads} unit=""
             statusColor={jobStatistics ? "#fff" : "#fff"}
@@ -244,7 +259,7 @@ export default function OperatorDashboard({
       <div className="dashboard-features-container">
         <div className="telemetry-row">
           <div className="telemetry-col" style={{ flex: 1.5 }}>
-            <MetricCard 
+            <MetricCard
               title="LIVE POSITION"
               value={`X: ${mX}`}
               unit="mm"
@@ -441,8 +456,8 @@ export default function OperatorDashboard({
 
       <div className="dashboard-features-container">
         <div className="dashboard-grid">
-          <MetricCard 
-            title="COMPONENTS" value={analytics.totalComponents} unit="" 
+          <MetricCard
+            title="COMPONENTS" value={analytics.totalComponents} unit=""
             statusColor="#2979ff" statusText="" subtext={jobStatistics ? "Current job sequence" : "No job loaded"} topAccent=""
           />
           <MetricCard
@@ -466,13 +481,12 @@ export default function OperatorDashboard({
               <span style={{ color: '#00e676' }}>LAST 7 RUN WINDOWS</span>
             </div>
             <div className="analytics-bars">
-              <div className="analytics-bar-column"><div className="analytics-bar" style={{ height: '40%' }}></div><div className="bar-label">R1</div></div>
-              <div className="analytics-bar-column"><div className="analytics-bar" style={{ height: '60%' }}></div><div className="bar-label">R2</div></div>
-              <div className="analytics-bar-column"><div className="analytics-bar" style={{ height: '45%' }}></div><div className="bar-label">R3</div></div>
-              <div className="analytics-bar-column"><div className="analytics-bar" style={{ height: '80%' }}></div><div className="bar-label">R4</div></div>
-              <div className="analytics-bar-column"><div className="analytics-bar" style={{ height: '55%' }}></div><div className="bar-label">R5</div></div>
-              <div className="analytics-bar-column"><div className="analytics-bar" style={{ height: '70%' }}></div><div className="bar-label">R6</div></div>
-              <div className="analytics-bar-column"><div className="analytics-bar" style={{ height: '30%' }}></div><div className="bar-label">R7</div></div>
+              {bars.map((bar, index) => (
+                <div className="analytics-bar-column" key={index} title={bar ? `${bar.duration}s` : 'No run'}>
+                  <div className="analytics-bar" style={{ height: bar ? `${bar.height}%` : '5%', opacity: bar ? 1 : 0.2 }}></div>
+                  <div className="bar-label">{bar ? bar.label : '-'}</div>
+                </div>
+              ))}
             </div>
           </div>
           <div className="metric-card" style={{ flex: 1, justifyContent: 'flex-start' }}>
@@ -510,3 +524,5 @@ export default function OperatorDashboard({
     </div>
   );
 }
+
+

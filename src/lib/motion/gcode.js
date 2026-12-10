@@ -85,8 +85,8 @@ export function dispensePoint({
   feedXY = 1500,
   feedZ = 500,
   dwellMs = 0,
-  valveOnCmd = 'M42 P4 S255',
-  valveOffCmd = 'M42 P4 S0',
+  valveOnCmd = 'M8',    // ESP32 GRBL: Coolant ON  → D8 HIGH → 983A valve OPEN
+  valveOffCmd = 'M9',   // ESP32 GRBL: Coolant OFF → D8 LOW  → 983A valve CLOSE
   axisMap = defaultAxisMap
 }) {
   const cmds = [];
@@ -128,8 +128,8 @@ export function dispenseBead({
   feedXY = 1500,
   feedZ = 500,
   feedBead = 500,
-  valveOnCmd = 'M42 P4 S255',
-  valveOffCmd = 'M42 P4 S0',
+  valveOnCmd = 'M8',    // ESP32 GRBL: Coolant ON  → D8 HIGH → 983A valve OPEN
+  valveOffCmd = 'M9',   // ESP32 GRBL: Coolant OFF → D8 LOW  → 983A valve CLOSE
   axisMap = defaultAxisMap
 }) {
   const cmds = [];

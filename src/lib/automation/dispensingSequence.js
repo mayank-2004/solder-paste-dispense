@@ -151,8 +151,8 @@ export class DispensingSequencer {
       xf,
       applyXf,
       toolOffset = { dx: 0, dy: 0 },
-      valveOnCmd = 'M42 P4 S255', // Digital output ON (Arduino Mega / Marlin M42)
-      valveOffCmd = 'M42 P4 S0',  // Digital output OFF
+      valveOnCmd = 'M8',    // ESP32 GRBL: Coolant ON  → D8 HIGH → 983A valve OPEN
+      valveOffCmd = 'M9',   // ESP32 GRBL: Coolant OFF → D8 LOW  → 983A valve CLOSE
       dispenseHeight = 0.5,     // mm above board to dispense
       side = 'top',             // current board side
       boardWidth = 0            // for mirroring

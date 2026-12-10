@@ -168,7 +168,7 @@ export class FiducialVisionDetector {
             const lum = blurred.ucharPtr(py, px)[0];
             if (dist <= r) {
               coreSum += lum; coreCount++;
-              if (lum > 110) fillCount++;
+              if (lum >= 70) fillCount++;
             } else if (dist <= r * 1.4) {
               boundarySum += lum; boundaryCount++;
             } else if (dist <= r * 2.5) {
@@ -207,32 +207,28 @@ export class FiducialVisionDetector {
 
         let rejectReason = null;
 
-        // Rule 1: overall core must be bright enough to be metallic copper
-        // (lowered from 90 → 75 to accept fiducials dimmed by auto-exposure bias)
-        if (coreMean < 75) {
+        // Rule 1: overall core must be bright enough to be metallic copper (handles matte/dull fiducials)
+        if (coreMean < 70) {
           rejectReason = 'Dark Center (Not Copper)';
         }
         // Rule 2: ring/donut pattern — the primary through-hole signature.
-        // Through-hole: innerCore (drill hole) significantly darker than overall core (annular rim).
-        // Solid fiducial: innerCoreMean ≈ coreMean (uniform bright pad, no dip at centre).
-        else if (innerCoreMean < coreMean - 22 && innerCoreMean < 115) {
+        else if (innerCoreMean < coreMean - 25 && innerCoreMean < 115) {
           rejectReason = 'Ring Pattern (Through-Hole: Dark Drill Centre)';
         }
         // Rule 3: viewed from above, through-hole barrel wall reflects — dark core, bright ring
         else if (coreMean < boundaryMean - 12) {
           rejectReason = 'Through-Hole (Dark Core / Bright Ring)';
         }
-        // Rule 4: outer zone must be darker than core (solder mask surrounding the pad is dark)
-        else if (outerMean > coreMean + 20) {
+        // Rule 4: outer zone must not be bright copper flood unless boundary ring is clearly darker than core
+        else if (outerMean > coreMean + 25 && (coreMean - boundaryMean) < 10) {
           rejectReason = 'Via/Hole (Bright Outer Halo)';
         }
         // Rule 5: fill ratio — solid pad vs hollow hole
-        // (lowered from 0.55 → 0.48 to be less aggressive with real fiducials near edges)
-        else if (fillRatio < 0.48) {
+        else if (fillRatio < 0.70) {
           rejectReason = 'Low Fill (Hollow — Likely Via)';
         }
-        // Rule 6: outer zone must not be bright copper flood (not on solder mask)
-        else if (outerMean > 165) {
+        // Rule 6: outer zone must not be bright copper flood when boundary isn't darker
+        else if (outerMean > 185 && (coreMean - boundaryMean) < 12) {
           rejectReason = 'No Mask Isolation (Copper Flood)';
         }
 

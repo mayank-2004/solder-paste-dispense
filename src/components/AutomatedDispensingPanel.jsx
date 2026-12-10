@@ -1119,7 +1119,7 @@ export default function AutomatedDispensingPanel({
       if (window.serial?.halt) {
         await window.serial.halt();
       }
-      await window.serial.writeLine('M42 P4 S0');
+      await window.serial.writeLine('M9');         // GRBL: Coolant OFF → D8 LOW → 983A valve CLOSE
       await window.serial.writeLine('G1 Z10 F3000');
     } catch (e) { }
     setJobStage('idle');

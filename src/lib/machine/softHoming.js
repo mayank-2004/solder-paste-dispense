@@ -108,6 +108,9 @@ export async function runSoftJogHoming({ onLog = console.log, onProgress } = {})
   };
   let pendingOkResolver = null;
   let alarmOccurred = false;
+  // Active axis contact watcher — fires \x85 the instant Pn:<Axis> arrives in onData
+  let activeSeekAxis = null;       // 'X' | 'Y' | 'Z' | null
+  let activeSeekResolver = null;   // resolves immediately when Pn:<Axis> or Alarm hits
 
   const unsubscribeData = window.serial.onData
     ? window.serial.onData((line) => {
@@ -130,6 +133,13 @@ export async function runSoftJogHoming({ onLog = console.log, onProgress } = {})
             pendingOkResolver = null;
             resolve(false);   // unblock sendCmd so it can send $X
           }
+          if (activeSeekResolver) {
+            const resolve = activeSeekResolver;
+            activeSeekResolver = null;
+            activeSeekAxis = null;
+            writeRaw('\x85').catch(() => {});
+            resolve('alarm');
+          }
         }
 
         // $X unlock confirmation
@@ -148,6 +158,20 @@ export async function runSoftJogHoming({ onLog = console.log, onProgress } = {})
           currentStatus = parsed;
           if (parsed.state.toLowerCase() === 'alarm') alarmOccurred = true;
           else if (parsed.state.toLowerCase() === 'idle') alarmOccurred = false;
+
+          // Instantaneous Pn:<Axis> detection: cancel jog and wake up seek loop with 0 ms delay
+          if (activeSeekAxis && activeSeekResolver) {
+            const axisKey = activeSeekAxis.toLowerCase();
+            const pinHit = parsed.pins[axisKey] || parsed.pn.includes(activeSeekAxis);
+            const alarmHit = parsed.state.toLowerCase() === 'alarm';
+            if (pinHit || alarmHit) {
+              const resolve = activeSeekResolver;
+              activeSeekResolver = null;
+              activeSeekAxis = null;
+              writeRaw('\x85').catch(() => {});
+              resolve(pinHit ? 'pin' : 'alarm');
+            }
+          }
         }
       })
     : null;
@@ -193,45 +217,62 @@ export async function runSoftJogHoming({ onLog = console.log, onProgress } = {})
   };
 
   // ── seek an axis toward its limit switch ─────────────────────────────────
-  // ESP32 GRBL hard_limits=false → switch contact shows in Pn: only, never ALARM.
-  // We detect BOTH pin-trigger AND alarm-state for maximum compatibility.
-  const seekUntilContact = async (axisName, seekDist, seekFeed, graceMs, timeoutMs = 120000) => {
+  // Polls '?' at 40 ms intervals with zero blind grace sleep.
+  // The moment Pn:<Axis> appears in '?' status, onData fires '\x85' immediately
+  // and resolves this promise so pullOff() runs without delay.
+  const seekUntilContact = async (axisName, seekDist, seekFeed, _graceMs = 0, timeoutMs = 120000) => {
     const axisKey = axisName.toLowerCase();
     alarmOccurred = false;
+    currentStatus = { ...currentStatus, pn: '', pins: { x: false, y: false, z: false, p: false } };
 
-    log(`[Homing] Seeking ${axisName} limit → $J=G91 G21 ${axisName}${seekDist} F${seekFeed}  (grace=${graceMs}ms)`);
+    log(`[Homing] Seeking ${axisName} limit → $J=G91 G21 ${axisName}${seekDist} F${seekFeed}`);
 
-    // $J=G91 G21 ... — explicit relative (G91) + metric (G21) in jog command
+    let contactReason = null;
+    const contactPromise = new Promise((resolve) => {
+      activeSeekAxis = axisName.toUpperCase();
+      activeSeekResolver = (reason) => {
+        contactReason = reason;
+        resolve(reason);
+      };
+    });
+
+    // Send jog — GRBL replies 'ok' immediately when it accepts the jog
     await sendCmd(`$J=G91 G21 ${axisName}${seekDist} F${seekFeed}`, 2000);
 
-    // Grace period: let motor ramp up before polling
-    // Z has accel=25 mm/s² → needs ~500 ms to establish motion
-    await delay(graceMs);
-
     const startTime = Date.now();
-    while (Date.now() - startTime < timeoutMs) {
+    while (!contactReason && Date.now() - startTime < timeoutMs) {
       await writeRaw('?');
-      await delay(100);   // 100 ms poll — safe for ESP32 USB CDC buffer
+      // Wait up to 40 ms OR wake up immediately if contactPromise resolves!
+      await Promise.race([contactPromise, delay(40)]);
 
-      // Primary detection: Pn: field appears when limit pin is active
-      const pinHit   = currentStatus.pins[axisKey] || currentStatus.pn.includes(axisName);
-      // Fallback: ALARM state (would only happen if hard_limits were enabled in future)
-      const alarmHit = currentStatus.state.toLowerCase() === 'alarm' || alarmOccurred;
-
-      if (pinHit || alarmHit) {
-        log(
-          `[Homing] ${axisName} limit switch contact detected! ` +
-          `(${pinHit ? 'Pn:' + currentStatus.pn : 'Alarm state'})`
-        );
-        return true;
+      if (!contactReason) {
+        const pinHit = currentStatus.pins[axisKey] || currentStatus.pn.includes(axisName);
+        const alarmHit = currentStatus.state.toLowerCase() === 'alarm' || alarmOccurred;
+        if (pinHit || alarmHit) {
+          contactReason = pinHit ? 'pin' : 'alarm';
+          activeSeekAxis = null;
+          activeSeekResolver = null;
+          await writeRaw('\x85');
+          break;
+        }
       }
+    }
+
+    activeSeekAxis = null;
+    activeSeekResolver = null;
+
+    if (contactReason) {
+      log(
+        `[Homing] ${axisName} switch detected (${contactReason === 'pin' ? 'Pn:' + (currentStatus.pn || axisName) : 'Alarm'}) → immediate cancel & pull-off!`
+      );
+      return true;
     }
 
     // Timed out — cancel jog and bail
     await writeRaw('\x85');
-    await delay(60);
+    await delay(50);
     await sendCmd('$X', 1500);
-    throw new Error(`${axisName}-axis homing timed out (120 s) — no limit switch contact. Check wiring on gpio.${axisKey === 'x' ? 32 : axisKey === 'y' ? 21 : 22}`);
+    throw new Error(`${axisName}-axis homing timed out (120 s) — no limit switch contact. Check ${axisName} limit switch wiring.`);
   };
 
   // ── per-axis pull-off (your exact sequence) ───────────────────────────────
@@ -295,7 +336,7 @@ export async function runSoftJogHoming({ onLog = console.log, onProgress } = {})
 
   // ═══════════════════════════════════════════════════════════════════════════
   try {
-    log('[Homing] ═══ Soft-Jog Homing & 10 mm Pull-Off START (ESP32 GRBL) ═══', true);
+    log('[Homing] ═══ Soft-Jog Homing & 10 mm Pull-Off START (Arduino Mega / RAMPS 1.4) ═══', true);
     if (onProgress) onProgress('Pre-Flight', 0, 4);
 
     // ── STEP 0: Pre-Flight ─────────────────────────────────────────────────

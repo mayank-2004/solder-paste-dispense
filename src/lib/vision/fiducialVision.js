@@ -72,12 +72,12 @@ export class FiducialVisionDetector {
 
       const circles = new window.cv.Mat();
 
-      const MIN_DIAMETER_MM = 0.3;
-      const MAX_DIAMETER_MM = 3.0;
+      const MIN_DIAMETER_MM = 0.5;
+      const MAX_DIAMETER_MM = 1.8;
 
-      const minRadiusPx = Math.floor((MIN_DIAMETER_MM / 2) * pxPerMm * 0.8);
-      const maxRadiusPx = Math.ceil((MAX_DIAMETER_MM / 2) * pxPerMm * 1.5);
-      const minDist = Math.max(maxRadiusPx * 1.5, 10);
+      const minRadiusPx = Math.floor((MIN_DIAMETER_MM / 2) * pxPerMm * 0.85);
+      const maxRadiusPx = Math.ceil((MAX_DIAMETER_MM / 2) * pxPerMm * 1.15);
+      const minDist = Math.max(maxRadiusPx * 1.5, 20);
 
       window.cv.HoughCircles(
         blurred,
@@ -86,8 +86,8 @@ export class FiducialVisionDetector {
         1,
         minDist,
         100, // Canny high threshold
-        18,  // Accumulator threshold (lowered; zone filters handle false positives)
-        Math.max(3, minRadiusPx),
+        24,  // Calibrated accumulator threshold (rejects ring light glare and bed texture)
+        Math.max(15, minRadiusPx),
         Math.min(minRadiusPx * 10, maxRadiusPx)
       );
 
@@ -207,28 +207,32 @@ export class FiducialVisionDetector {
 
         let rejectReason = null;
 
-        // Rule 1: overall core must be bright enough to be metallic copper (handles matte/dull fiducials)
-        if (coreMean < 70) {
+        // Rule 0: Specular glare / ring light reflection rejection
+        if (coreMean > 248) {
+          rejectReason = 'Specular Glare (Camera Ring Light Reflection)';
+        }
+        // Rule 1: overall core must be bright enough to be metallic copper
+        else if (coreMean < 95 || innerCoreMean < 90) {
           rejectReason = 'Dark Center (Not Copper)';
         }
         // Rule 2: ring/donut pattern — the primary through-hole signature.
-        else if (innerCoreMean < coreMean - 25 && innerCoreMean < 115) {
+        else if (innerCoreMean < coreMean - 15) {
           rejectReason = 'Ring Pattern (Through-Hole: Dark Drill Centre)';
         }
-        // Rule 3: viewed from above, through-hole barrel wall reflects — dark core, bright ring
-        else if (coreMean < boundaryMean - 12) {
-          rejectReason = 'Through-Hole (Dark Core / Bright Ring)';
+        // Rule 3: Core must be significantly brighter than soldermask clearance ring (boundary)
+        else if (coreMean <= boundaryMean + 22) {
+          rejectReason = 'Inverted or Flat Contrast (Through-Hole, Ring Light or Bed Surface)';
         }
-        // Rule 4: outer zone must not be bright copper flood unless boundary ring is clearly darker than core
-        else if (outerMean > coreMean + 25 && (coreMean - boundaryMean) < 10) {
+        // Rule 4: outer zone must not have an overpowering bright halo
+        else if (outerMean > coreMean + 15) {
           rejectReason = 'Via/Hole (Bright Outer Halo)';
         }
         // Rule 5: fill ratio — solid pad vs hollow hole
-        else if (fillRatio < 0.70) {
+        else if (fillRatio < 0.55) {
           rejectReason = 'Low Fill (Hollow — Likely Via)';
         }
-        // Rule 6: outer zone must not be bright copper flood when boundary isn't darker
-        else if (outerMean > 185 && (coreMean - boundaryMean) < 12) {
+        // Rule 6: clearance ring must be dark bare substrate / solder mask opening
+        else if (boundaryMean > 150) {
           rejectReason = 'No Mask Isolation (Copper Flood)';
         }
 

@@ -41,58 +41,19 @@ function predictFidMachinePos(fid, allFiducials, xf, effectiveOrigin) {
     }
   }
 
-  // ── Priority 3: Single solved peer — axis-aware translation ──────────────
+  // ── Priority 3: Single solved peer — direct design-delta translation ───────
+  // Note: Do NOT compare machine coords against design-space effectiveOrigin to guess axis flips,
+  // because machine home (0,0) and Gerber origin are in different coordinate spaces and false-flipping
+  // sends the machine in the opposite direction. Once 2+ fiducials are solved, Priority 2
+  // (fitSimilarity) handles any real rotation/flip automatically.
   if (solved.length === 1) {
     const ref = solved[0];
-    // Vector from the solved fiducial to the target, in design space
     const dDesignX = fid.design.x - ref.design.x;
     const dDesignY = fid.design.y - ref.design.y;
-
-    // Determine Y-axis orientation by comparing the solved fiducial's design vs machine coords.
-    // If the machine's Y increased when the Gerber Y increased → same direction.
-    // If they moved in opposite directions → Y is flipped (most common with Gerber boards).
-    //
-    // We use a heuristic: if the machine's Y offset (machine.y - origin.y) has the
-    // opposite sign to the design's Y offset vs origin, the Y axis is inverted.
-    // Since we only have one reference point, we estimate axis orientation by checking
-    // whether design.y ≈ machine.y (same-orientation) or roughly -machine.y (flipped).
-    //
-    // The most reliable approach: check which prediction (flipped vs not) keeps us
-    // on the same side of the machine's current position as the design implies.
-    // We use the raw design-to-machine delta of the single solved point:
-    //   If ref.machine.y is close to ref.design.y → Y same direction.
-    //   If they have largely opposite signs → Y is likely flipped.
-    //
-    // Actually, the cleanest approach: use the design-space and machine-space relationship
-    // of the solved point itself to infer axis orientation:
-    //   designYSign  = sign(ref.design.y)   (Gerber: positive = up on board)
-    //   machineYSign = sign(ref.machine.y)  (machine: positive direction of Y motor)
-    // If they differ, Y is flipped.
-    //
-    // However, since machine origin is arbitrary, we can't rely on absolute signs.
-    // Instead, when we have the effective origin, we compute relative values:
-    let machineX, machineY;
-
-    if (effectiveOrigin) {
-      // Compute design offset relative to an anchor (origin)
-      const designRelX = ref.design.x - effectiveOrigin.x;
-      const designRelY = ref.design.y - effectiveOrigin.y;
-      const machineRelX = ref.machine.x - effectiveOrigin.x;
-      const machineRelY = ref.machine.y - effectiveOrigin.y;
-
-      // Check axis orientation: if design and machine have same-sign Y relative to origin → same dir
-      const yFlipped = designRelY !== 0 && Math.sign(designRelY) !== Math.sign(machineRelY);
-      const xFlipped = designRelX !== 0 && Math.sign(designRelX) !== Math.sign(machineRelX);
-
-      machineX = ref.machine.x + (xFlipped ? -dDesignX : dDesignX);
-      machineY = ref.machine.y + (yFlipped ? -dDesignY : dDesignY);
-    } else {
-      // No origin — use plain translation (same as before, but note the limitation)
-      machineX = ref.machine.x + dDesignX;
-      machineY = ref.machine.y + dDesignY;
-    }
-
-    return { x: machineX, y: machineY };
+    return {
+      x: ref.machine.x + dDesignX,
+      y: ref.machine.y + dDesignY,
+    };
   }
 
   // ── Priority 4: Origin offset only ───────────────────────────────────────
@@ -348,6 +309,53 @@ export default function CameraPanel({
 
   const [qualityResult, setQualityResult] = useState(null);
   const [autoDetecting, setAutoDetecting] = useState(false);
+  // Single-board fiducial propagation mode: detect only Board 1's fiducials with camera,
+  // then mathematically compute & populate machine coordinates for all other boards in panelBoards.
+  const [singleBoardFiducialMode, setSingleBoardFiducialMode] = useState(false);
+  const singleBoardModeRef = useRef(false);
+  useEffect(() => { singleBoardModeRef.current = singleBoardFiducialMode; }, [singleBoardFiducialMode]);
+
+  /**
+   * Propagates Board 1's solved fiducial transform to all other boards in panelBoards.
+   * Keeps every board's fiducial machine coordinates covered without scanning each board.
+   */
+  const propagateBoard1ToPanel = useCallback((boards) => {
+    if (!boards || boards.length <= 1) return { boards, propagatedCount: 0 };
+    const board0 = boards[0];
+    const solved0 = (board0?.fiducials || []).filter(f => f.design && f.machine);
+    if (solved0.length < 2) return { boards, propagatedCount: 0 };
+
+    const T0 = solved0.length >= 3
+      ? fitAffine(solved0.map(f => f.design), solved0.map(f => f.machine))
+      : fitSimilarity(solved0.map(f => f.design), solved0.map(f => f.machine));
+    if (!T0) return { boards, propagatedCount: 0 };
+
+    let propagatedCount = 0;
+    const updated = boards.map((b, idx) => {
+      if (idx === 0) return { ...b, xf: T0 };
+      const newFids = (b.fiducials || []).map(f => {
+        if (!f.design) return f;
+        const m = applyTransform(T0, f.design);
+        propagatedCount++;
+        return {
+          ...f,
+          machine: { x: parseFloat(m.x.toFixed(4)), y: parseFloat(m.y.toFixed(4)) },
+          autoDetected: true,
+          propagatedFromBoard1: true,
+          confidence: 0.95,
+        };
+      });
+      const solvedB = newFids.filter(f => f.design && f.machine);
+      const boardXf = solvedB.length >= 3
+        ? fitAffine(solvedB.map(f => f.design), solvedB.map(f => f.machine))
+        : solvedB.length === 2
+          ? fitSimilarity(solvedB.map(f => f.design), solvedB.map(f => f.machine))
+          : T0;
+      return { ...b, fiducials: newFids, xf: boardXf };
+    });
+
+    return { boards: updated, propagatedCount };
+  }, []);
 
   const [visionEnabled, setVisionEnabled] = useState(false);
   const [qualityEnabled, setQualityEnabled] = useState(false);
@@ -1041,19 +1049,20 @@ export default function CameraPanel({
     settleUntilRef.current = Date.now() + 2200; // ~2 s for machine to arrive and settle
 
     const cmds = moveAbs({ x: camX, y: camY, feed: 2000 });
-    // Cap travel acceleration before a large move to prevent sudden jerk on start.
-    // M204 T sets the non-printing (travel) acceleration in mm/s².
-    const accelOn = firmwareCommands.setAccel(500);
-    if (accelOn) window.serial.writeLine(accelOn).catch(() => { });
-    window.serial.writeLine('G90').catch(() => { });
-    cmds.forEach(c => window.serial.writeLine(c).catch(() => { }));
-    // Restore acceleration after move is queued
-    const accelOff = firmwareCommands.setAccel(1000);
-    if (accelOff) window.serial.writeLine(accelOff).catch(() => { });
+    // Send sequentially without EEPROM $120 writes (EEPROM writes stall GRBL interrupts and drop G1)
+    (async () => {
+      try {
+        await window.serial.writeLine('G90');
+        for (const c of cmds) await window.serial.writeLine(c);
+        console.log(`[AutoSearch] Moving to ${fidActiveId} (${cProps.activeBoardName}) -> X${camX.toFixed(3)} Y${camY.toFixed(3)}`);
+      } catch (err) {
+        console.warn('[AutoSearch] Move failed:', err);
+      }
+    })();
 
     setAutoSearchStatus(`Moving to ${fidActiveId}…`);
     setTimeout(() => setAutoSearchStatus(''), 2500);
-  }, [fidActiveId, detectionInterval, panelXf]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fidActiveId, detectionInterval, panelXf, activeBoardName]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // --- OVERWRITE HELPER: update a specific slot by ID without advancing the arm dropdown ---
   const overwriteFiducialById = (id, coord) => {
@@ -1077,7 +1086,13 @@ export default function CameraPanel({
         const newFids = pBoards[bIdx].fiducials.map(f =>
           f.id === id ? { ...f, machine: coord, autoDetected: true } : f
         );
-        setPBoards(pBoards.map((b, i) => i === bIdx ? { ...b, fiducials: newFids } : b));
+        const updatedBoards = pBoards.map((b, i) => i === bIdx ? { ...b, fiducials: newFids } : b);
+        if (singleBoardModeRef.current && bIdx === 0 && updatedBoards.length > 1) {
+          const { boards: propBoards } = propagateBoard1ToPanel(updatedBoards);
+          setPBoards(propBoards);
+        } else {
+          setPBoards(updatedBoards);
+        }
         return;
       }
     }
@@ -1237,7 +1252,17 @@ export default function CameraPanel({
     }
 
     if (changedBoards && setPBoards) {
-      setPBoards(nextBoards);
+      if (singleBoardModeRef.current && activeBIdx === 0 && nextBoards.length > 1) {
+        const { boards: propBoards, propagatedCount } = propagateBoard1ToPanel(nextBoards);
+        setPBoards(propBoards);
+        if (propagatedCount > 0) {
+          toast.success(`Board 1 solved — auto-filled ${propagatedCount} fiducials across all ${propBoards.length} boards!`);
+          savedFidId = null; // All boards are now filled; disarm instead of advancing to Board 2
+          cProps.onAdvanceArmedFid?.(null);
+        }
+      } else {
+        setPBoards(nextBoards);
+      }
       console.log(`[FiducialStorage] Saved machine coord (${estimatedWorld.x.toFixed(3)}, ${estimatedWorld.y.toFixed(3)}) to board [${boardName}]`);
     } else if (fidsChanged && updateCallback) {
       updateCallback(nextFids);
@@ -1255,9 +1280,9 @@ export default function CameraPanel({
   const servoStateRef = useRef({ phase: 'idle', lockedAt: null });
   const settleUntilRef = useRef(0);     // suppress detection until this timestamp (ms)
   const isJoggingRef = useRef(false);   // atomic mutex — set BEFORE any await to block re-entry
-  const CONVERGE_MM = 0.03;             // save fiducial when crosshair is within 0.03mm
-  const TRULY_CENTRED_MM = 0.08;
-  const CONVERGE_STABLE_FRAMES = 1;
+  const CONVERGE_MM = 0.08;             // save fiducial when crosshair is within 0.08mm (80 microns)
+  const TRULY_CENTRED_MM = 0.12;
+  const CONVERGE_STABLE_FRAMES = 2;
   const convergenceCountRef = useRef(0);
   const hasJoggedInCycleRef = useRef(false);
 
@@ -1282,19 +1307,44 @@ export default function CameraPanel({
   const hasJoggedRef = useRef(false);
 
   // Start continuous fiducial detection — branches on pythonMode
-  const startContinuousDetection = () => {
+  const startContinuousDetection = async () => {
     if (pythonMode) {
       // ── Python Mode ─────────────────────────────────────────────────
       if (!streamOn) { toast.warning('Start the camera first!'); return; }
-      if (detectionInterval) {
-        clearInterval(pythonPollRef.current); pythonPollRef.current = null;
+      if (detectionInterval || pythonPollRef.current) {
+        if (pythonPollRef.current) { clearInterval(pythonPollRef.current); pythonPollRef.current = null; }
         fetch(`${pythonUrlRef.current}/api/stop_detect`, { method: 'POST' }).catch(() => { });
         setDetectionInterval(null);
+        isJoggingRef.current = false;
         servoStateRef.current = { phase: 'idle', lockedAt: null };
         return;
       }
-      fetch(`${pythonUrlRef.current}/api/set_px_per_mm/${pixelsPerMm || 98.5}`, { method: 'POST' }).catch(() => { });
-      fetch(`${pythonUrlRef.current}/api/start_detect`, { method: 'POST' }).catch(() => { });
+
+      // Reset all servo/guard refs immediately so the very first click starts cleanly
+      isJoggingRef.current = false;
+      settleUntilRef.current = 0;
+      saveBlockRef.current = 0;
+      convergenceCountRef.current = 0;
+      hasJoggedInCycleRef.current = false;
+      servoStateRef.current = { phase: 'idle', lockedAt: null };
+
+      // Ensure Python server receives px/mm and start_detect (with 1 retry) before polling
+      try {
+        await fetch(`${pythonUrlRef.current}/api/set_px_per_mm/${pixelsPerMm || 98.5}`, { method: 'POST' });
+      } catch { }
+      let started = false;
+      for (let attempt = 0; attempt < 2 && !started; attempt++) {
+        try {
+          const res = await fetch(`${pythonUrlRef.current}/api/start_detect`, { method: 'POST' });
+          if (res.ok) started = true;
+        } catch {
+          if (attempt === 0) await new Promise(r => setTimeout(r, 150));
+        }
+      }
+      if (!started) {
+        toast.error('Vision server did not respond to Start Auto-Detect.');
+        return;
+      }
 
       const pollId = setInterval(async () => {
         // ── ATOMIC MUTEX ──────────────────────────────────────────────
@@ -1335,6 +1385,12 @@ export default function CameraPanel({
 
           // ── CONVERGED ─────────────────────────────────────────────
           if (dist <= CONVERGE_MM) {
+            convergenceCountRef.current += 1;
+            if (convergenceCountRef.current < CONVERGE_STABLE_FRAMES) {
+              // Wait one more fresh frame (~300ms) to confirm machine has physically settled on center
+              isJoggingRef.current = false;
+              return;
+            }
             servoStateRef.current = { phase: 'converged', lockedAt: { x: machPos.x, y: machPos.y } };
             convergenceCountRef.current = 0;
             hasJoggedInCycleRef.current = false;
@@ -1345,28 +1401,32 @@ export default function CameraPanel({
             isJoggingRef.current = false;
             return;
           }
+          convergenceCountRef.current = 0;
 
-          // ── PROPORTIONAL JOG ──────────────────────────────────────
-          // Coarse phase (dist > 0.3mm): full offset, fast feed — closes gap quickly.
-          // Fine phase   (dist ≤ 0.3mm): 75% damping, slow feed — prevents overshoot.
-          const isCoarse = dist > 0.3;
-          const DAMP = isCoarse ? 1.0 : 0.75;
-          const FEED = isCoarse ? 3000 : 800; // mm/min
+          // ── 3-STAGE DAMPED PROPORTIONAL JOG (prevents overshoot & oscillation) ──
+          // Coarse (>1.0mm): 80% damp @ 600 mm/min — smooth approach, never overshoots
+          // Medium (>0.25mm): 65% damp @ 250 mm/min
+          // Fine   (<=0.25mm): 50% damp @ 100 mm/min — gentle micro-step into center
+          const DAMP = dist > 1.0 ? 0.80 : dist > 0.25 ? 0.65 : 0.50;
+          const FEED = dist > 1.0 ? 600 : dist > 0.25 ? 250 : 100; // mm/min
+          const MAX_STEP_MM = 3.0;
+          const rawStepDist = dist * DAMP;
+          const scale = rawStepDist > MAX_STEP_MM ? (MAX_STEP_MM / rawStepDist) : 1.0;
 
-          const jogDx = parseFloat((dx * DAMP).toFixed(4));
-          const jogDy = parseFloat((dy * DAMP).toFixed(4));
+          const jogDx = parseFloat((dx * DAMP * scale).toFixed(4));
+          const jogDy = parseFloat((dy * DAMP * scale).toFixed(4));
           const jogDist = Math.hypot(jogDx, jogDy);
 
-          // Settle = physical travel time + 500ms camera stabilisation
+          // Settle = physical travel time + 400ms camera/Python stabilisation
           const moveTimeMs = (jogDist / (FEED / 60)) * 1000;
-          const settleMs = Math.max(500, Math.ceil(moveTimeMs + 500));
+          const settleMs = Math.max(450, Math.ceil(moveTimeMs + 400));
           settleUntilRef.current = Date.now() + settleMs;
           // Keep mutex locked for the full settle so no duplicate fires
           setTimeout(() => { isJoggingRef.current = false; }, settleMs);
 
           console.log(`[PyServo] Jog ΔX:${jogDx.toFixed(3)} ΔY:${jogDy.toFixed(3)} | feed:${FEED} | settle:${settleMs}ms`);
           try {
-            const cmds = jogRel({ dx: jogDx, dy: jogDy, feed: FEED });
+            const cmds = [...jogRel({ dx: jogDx, dy: jogDy, feed: FEED }), 'G90'];
             if (window.serial?.writeLine) for (const line of cmds) await window.serial.writeLine(line);
             hasJoggedInCycleRef.current = true;
           } catch (err) {
@@ -1959,6 +2019,35 @@ export default function CameraPanel({
         >
           {pythonMode ? '🐍 Python Mode' : '🌐 Browser Mode'}
           {pythonMode && <span style={{ marginLeft: 6, fontSize: '0.75em' }}>{pythonServerOk ? '🟢' : '🔴'}</span>}
+        </button>
+        {/* Single-Board vs All-Boards Panel Fiducial Mode Toggle */}
+        <button
+          onClick={() => {
+            const next = !singleBoardFiducialMode;
+            setSingleBoardFiducialMode(next);
+            if (next && panelBoards && panelBoards.length > 1) {
+              const { boards: propBoards, propagatedCount } = propagateBoard1ToPanel(panelBoards);
+              if (propagatedCount > 0 && setPanelBoards) {
+                setPanelBoards(propBoards);
+                toast.success(`1st-Board Mode ON — propagated Board 1 fiducials to all ${propBoards.length} boards!`);
+              } else {
+                toast.info('1st-Board Mode ON — detect Board 1 fiducials and remaining boards will auto-fill.');
+              }
+            }
+          }}
+          style={{
+            padding: '4px 10px', borderRadius: 6, fontSize: '0.8em', cursor: 'pointer', fontWeight: 'bold',
+            border: '1px solid ' + (singleBoardFiducialMode ? '#0d6efd' : '#6c757d'),
+            background: singleBoardFiducialMode ? '#cfe2ff' : '#f8f9fa',
+            color: singleBoardFiducialMode ? '#084298' : '#495057',
+          }}
+          title={
+            singleBoardFiducialMode
+              ? '1st Board Only: Detect Board 1 fiducials with camera and auto-calculate all other boards'
+              : 'All Boards: Detect every board fiducial individually with camera'
+          }
+        >
+          {singleBoardFiducialMode ? '⚡ 1st Board Only (Auto-Fill All)' : '🔍 All Boards (Scan Each)'}
         </button>
         {pythonMode && (
           <>

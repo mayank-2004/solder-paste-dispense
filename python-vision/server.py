@@ -26,27 +26,16 @@ CAMERA_INDEX = 1          # Machine USB webcam index — auto-scan will also try
 FRAME_WIDTH  = 1280
 FRAME_HEIGHT = 720
 MJPEG_QUALITY = 85        # JPEG quality 0-100 (higher = better quality, more bandwidth)
-DETECTION_INTERVAL = 0.5  # Seconds between vision analysis frames (not stream frames)
+DETECTION_INTERVAL = 0.06 # Real-time 60ms detection response for responsive motion tracking
 
-# Hough Circle parameters — tune these for your fiducial size
+# Hough Circle parameters — matched to Glue-dispensing proven values
 HOUGH_DP          = 1.2
-HOUGH_MIN_DIST    = 40    # Minimum px distance between circle centres
-HOUGH_PARAM1      = 65    # Canny upper threshold (tuned for matte + shiny metal)
-HOUGH_PARAM2      = 20    # Accumulator threshold
-HOUGH_MIN_RADIUS  = 14    # Min fiducial radius in px
+HOUGH_MIN_DIST    = 22    # Allow inner metal pad to be found even if outer clearance ring is also detected
+HOUGH_PARAM1      = 80    # Canny upper threshold
+HOUGH_PARAM2      = 22    # Accumulator threshold
+HOUGH_MIN_RADIUS  = 10    # Min fiducial radius in px
 HOUGH_MAX_RADIUS  = 80    # Max fiducial radius in px
 PX_PER_MM         = 98.5  # Calibrated pixels-per-mm
-
-# Fiducial Verification Thresholds (differentiates real fiducials from vias, pads, bed, glare)
-FID_MIN_RADIUS_MM   = 0.25  # 0.50 mm min diameter (rejects tiny glare specs on metal)
-FID_MAX_RADIUS_MM   = 0.80  # 1.60 mm max diameter (rejects large mounting holes)
-FID_MIN_INNER_V     = 70    # Min center brightness (rejects dark drill holes / vias)
-FID_MIN_SOLID_FRAC  = 0.72  # Min fraction of core pixels >= 70 (rejects hollow through-holes)
-FID_MAX_CORE_SAT    = 48    # Max HSV saturation of metal core (rejects green mask / silkscreen)
-FID_MIN_RING_ISO    = 0.78  # Min non-metal fraction in 1.15r..1.65r clearance ring (360-deg halo)
-FID_MIN_QUAD_ISO    = 0.52  # Min non-metal fraction per quadrant (rejects edges of big metal pads)
-FID_MIN_SAT_JUMP    = 18    # Min (ring_sat - core_sat) jump from metal to clearance ring
-FID_MIN_OUTER_GREEN = 0.22  # Min green PCB mask fraction in 1.75r..2.45r (rejects white bed/metal)
 
 # ──────────────────────────────────────────────
 # Shared state (thread-safe via a lock)
@@ -54,6 +43,8 @@ FID_MIN_OUTER_GREEN = 0.22  # Min green PCB mask fraction in 1.75r..2.45r (rejec
 state_lock = threading.Lock()
 shared_state = {
     "detecting":     False,    # Is active detection enabled?
+    "locked":        False,    # True when confirmed fiducial is tracked
+    "confidence":    0.0,      # Current detection confidence score (0.0 to 1.0)
     "circles":       [],       # List of detected circles [{x, y, r, offset_dx, offset_dy}]
     "best_circle":   None,     # The single best/nearest-to-crosshair circle
     "offset_dx":     0.0,      # mm offset to move camera crosshair onto best circle
@@ -205,6 +196,153 @@ def camera_loop():
 
 
 
+def get_effective_px_per_mm(frame_width: int) -> float:
+    base_val = float(PX_PER_MM)
+    if frame_width <= 0 or frame_width == 1280:
+        return base_val
+    return base_val * (float(frame_width) / 1280.0)
+
+
+def refine_fiducial_to_metal_pad(gray: np.ndarray, px: int, py: int, pr: int):
+    """
+    HoughCircles frequently locks onto the dark solder-mask clearance ring
+    (larger than the copper/HASL pad). Snap centre + radius to the bright
+    metallic pad so downstream isolation/fill checks see the real fiducial.
+    """
+    h, w = gray.shape[:2]
+    margin = max(pr + 8, int(pr * 1.15))
+    x1, y1 = max(0, px - margin), max(0, py - margin)
+    x2, y2 = min(w, px + margin), min(h, py + margin)
+    roi = gray[y1:y2, x1:x2]
+    if roi.size < 25:
+        return px, py, pr
+
+    blurred = cv2.GaussianBlur(roi, (5, 5), 0)
+    roi_cx, roi_cy = px - x1, py - y1
+    ry_i, rx_i = np.ogrid[:roi.shape[0], :roi.shape[1]]
+    in_circle = np.hypot(rx_i - roi_cx, ry_i - roi_cy) <= max(10, pr * 1.12)
+    circle_vals = blurred[in_circle]
+    if circle_vals.size < 25:
+        return px, py, pr
+    otsu_t, _ = cv2.threshold(circle_vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, thresh = cv2.threshold(blurred, float(otsu_t), 255, cv2.THRESH_BINARY)
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    best_cnt = None
+    best_score = float("inf")
+    expected_area = max(1.0, np.pi * (pr * pr))
+
+    for cnt in contours or []:
+        area = cv2.contourArea(cnt)
+        if area < 12:
+            continue
+        peri = cv2.arcLength(cnt, True)
+        if peri <= 0:
+            continue
+        circularity = (4 * np.pi * area) / (peri * peri)
+        if circularity < 0.35:
+            continue
+        M = cv2.moments(cnt)
+        if M["m00"] == 0:
+            continue
+        cx_cnt = M["m10"] / M["m00"]
+        cy_cnt = M["m01"] / M["m00"]
+        dist = np.hypot(cx_cnt - roi_cx, cy_cnt - roi_cy)
+        size_ratio = area / expected_area
+        if size_ratio > 1.35 or dist > max(pr * 1.15, 18):
+            continue
+        score = dist + abs(size_ratio - 0.55) * 12.0
+        if score < best_score:
+            best_score = score
+            best_cnt = cnt
+
+    if best_cnt is not None:
+        (fx, fy), fr = cv2.minEnclosingCircle(best_cnt)
+        if max(20, pr * 0.42) <= fr <= pr * 1.15:
+            return int(round(x1 + fx)), int(round(y1 + fy)), int(round(fr))
+
+    # Fallback: radial brightness drop (metal -> dark clearance)
+    max_r = min(pr + 6, px, py, w - px - 1, h - py - 1)
+    if max_r >= 8:
+        ys, xs = np.ogrid[-max_r:max_r + 1, -max_r:max_r + 1]
+        dist_map = np.sqrt(xs.astype(np.float32) ** 2 + ys.astype(np.float32) ** 2)
+        patch = gray[py - max_r:py + max_r + 1, px - max_r:px + max_r + 1]
+        if patch.shape == dist_map.shape:
+            profile = []
+            for r in range(2, max_r):
+                ring = (dist_map >= r - 0.5) & (dist_map < r + 0.5)
+                profile.append(float(patch[ring].mean()) if np.any(ring) else 0.0)
+            if len(profile) >= 4:
+                diffs = np.diff(np.asarray(profile, dtype=np.float32))
+                best_r, best_drop = None, 10.0
+                for i, drop in enumerate(diffs):
+                    r = i + 2
+                    if r < max(6, int(pr * 0.30)) or r > pr:
+                        continue
+                    if drop > best_drop:
+                        best_drop = float(drop)
+                        best_r = r
+                if best_r is not None:
+                    return px, py, int(best_r)
+
+    return px, py, pr
+
+
+def get_pad_geometric_center(gray: np.ndarray, px: int, py: int, pr: int):
+    """
+    Computes the glare-immune subpixel geometric centre of a metallic fiducial pad
+    using ring-relative midpoint thresholding + convexHull + minEnclosingCircle.
+    """
+    h, w = gray.shape[:2]
+    bs = max(24, int(pr * 1.85))
+    x1, y1 = max(0, int(px) - bs), max(0, int(py) - bs)
+    x2, y2 = min(w, int(px) + bs), min(h, int(py) + bs)
+    if x2 - x1 < 12 or y2 - y1 < 12:
+        return None
+    roi = gray[y1:y2, x1:x2]
+    rcx, rcy = float(px - x1), float(py - y1)
+    ry, rx = np.ogrid[:roi.shape[0], :roi.shape[1]]
+    rd = np.hypot(rx - rcx, ry - rcy)
+    cz = rd <= pr * 0.90
+    rz = (rd >= pr * 1.20) & (rd <= pr * 1.65)
+    if not np.any(cz) or not np.any(rz):
+        return None
+    cmed = float(np.median(roi[cz]))
+    rmed = float(np.median(roi[rz]))
+    seg_t = int(max(75, min(195, (cmed + rmed) * 0.5)))
+    _, th = cv2.threshold(cv2.GaussianBlur(roi, (5, 5), 0), seg_t, 255, cv2.THRESH_BINARY)
+    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    cnts, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    best_cnt = None
+    best_score = float("inf")
+    exp_area = np.pi * (pr * pr)
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < exp_area * 0.35 or area > exp_area * 2.2:
+            continue
+        if cv2.pointPolygonTest(c, (rcx, rcy), False) >= 0:
+            best_cnt = c
+            break
+        M = cv2.moments(c)
+        if M["m00"] == 0:
+            continue
+        d = np.hypot(M["m10"] / M["m00"] - rcx, M["m01"] / M["m00"] - rcy)
+        if d < best_score:
+            best_score = d
+            best_cnt = c
+    if best_cnt is None:
+        return None
+    hull = cv2.convexHull(best_cnt)
+    (fx, fy), fr = cv2.minEnclosingCircle(hull)
+    if fr < max(10.0, pr * 0.55) or fr > pr * 1.55:
+        return None
+    if np.hypot(fx - rcx, fy - rcy) > pr * 0.85:
+        return None
+    return float(x1 + fx), float(y1 + fy), float(fr)
+
+
 def get_frame() -> np.ndarray | None:
     with frame_lock:
         if latest_frame is None:
@@ -222,10 +360,10 @@ def get_frame() -> np.ndarray | None:
 def vision_loop():
     """
     Continuously analyses frames for fiducials and sharpness.
-    Runs at DETECTION_INTERVAL rate (not at camera frame rate) to
-    avoid consuming too much CPU during dispensing.
+    Ported from Glue-dispensing's proven central-ROI + 8-sector + convexHull pipeline.
     """
     sticky_best_circle = None
+    lock_decay_frames = 0
 
     while camera_thread_running:
         frame = get_frame()
@@ -233,205 +371,328 @@ def vision_loop():
             time.sleep(DETECTION_INTERVAL)
             continue
 
+        with state_lock:
+            is_detecting = shared_state["detecting"]
+
         h, w = frame.shape[:2]
         cx, cy = w // 2, h // 2  # Crosshair centre in pixels
 
         # ── Sharpness (Laplacian Variance) ──────────────────────────
         gray        = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        sharpness   = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        small_gray  = cv2.resize(gray, (320, 180), interpolation=cv2.INTER_NEAREST)
+        sharpness   = float(cv2.Laplacian(small_gray, cv2.CV_16S).var())
 
         # ── Fiducial Detection ───────────────────────────────────────
         detected_circles = []
         best_circle = None
         offset_dx = 0.0
         offset_dy = 0.0
-
-        with state_lock:
-            is_detecting = shared_state["detecting"]
+        locked_state = False
+        conf_state = 0.0
 
         if is_detecting:
-            # Dual-channel feature extraction:
-            # 1) Grayscale catches bright/shiny HASL fiducials
-            # 2) CLAHE + Inverted HSV Saturation catches dull/matte grey fiducials against tan clearance ring
-            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            sat_inv = 255 - hsv[:, :, 1]
-            clahe_g = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
-            feat_map = cv2.addWeighted(clahe_g, 0.45, sat_inv, 0.55, 0)
+            # Crop central 600x600 region around crosshair (ignores outer ring-light glare & white bed)
+            roi_w = min(600, w)
+            roi_h = min(600, h)
+            rx1 = (w - roi_w) // 2
+            ry1 = (h - roi_h) // 2
+            gray_crop = gray[ry1:ry1 + roi_h, rx1:rx1 + roi_w]
 
-            c_gray = cv2.HoughCircles(
-                cv2.GaussianBlur(gray, (7, 7), 1.5),
-                cv2.HOUGH_GRADIENT, dp=HOUGH_DP, minDist=HOUGH_MIN_DIST,
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            enhanced = clahe.apply(gray_crop)
+            blurred = cv2.GaussianBlur(enhanced, (7, 7), 1.5)
+
+            exp_radius_mm = 0.5
+            eff_px_mm = get_effective_px_per_mm(w)
+            hough_min_r = max(6, int(exp_radius_mm * 0.35 * eff_px_mm))
+            hough_max_r = min(120, int(exp_radius_mm * 1.80 * eff_px_mm))
+
+            raw = cv2.HoughCircles(
+                blurred, cv2.HOUGH_GRADIENT, dp=HOUGH_DP, minDist=HOUGH_MIN_DIST,
                 param1=HOUGH_PARAM1, param2=HOUGH_PARAM2,
-                minRadius=HOUGH_MIN_RADIUS, maxRadius=HOUGH_MAX_RADIUS
-            )
-            c_feat = cv2.HoughCircles(
-                cv2.GaussianBlur(feat_map, (7, 7), 1.5),
-                cv2.HOUGH_GRADIENT, dp=HOUGH_DP, minDist=HOUGH_MIN_DIST,
-                param1=HOUGH_PARAM1, param2=HOUGH_PARAM2,
-                minRadius=HOUGH_MIN_RADIUS, maxRadius=HOUGH_MAX_RADIUS
+                minRadius=hough_min_r, maxRadius=hough_max_r
             )
 
-            raw_list = []
-            for arr in (c_gray, c_feat):
-                if arr is not None:
-                    for (px, py, pr) in np.round(arr[0, :]).astype(int):
-                        # Deduplicate candidates within 12 px and similar radius
-                        if not any(abs(px - ox) < 12 and abs(py - oy) < 12 and abs(pr - opr) < 10
-                                   for (ox, oy, opr) in raw_list):
-                            raw_list.append((px, py, pr))
+            candidate_list = []
+            if raw is not None:
+                for (cpx, cpy, pr) in np.round(raw[0, :]).astype(int):
+                    candidate_list.append((int(cpx + rx1), int(cpy + ry1), int(pr)))
 
-            for (px, py, pr) in raw_list:
-                # Physical size constraint
-                radius_mm = pr / PX_PER_MM
-                if radius_mm < FID_MIN_RADIUS_MM or radius_mm > FID_MAX_RADIUS_MM:
-                    continue
-
-                # Reject circles clipped by frame boundary
-                if px - pr < 2 or py - pr < 2 or px + pr >= w - 2 or py + pr >= h - 2:
-                    continue
-
-                box_size = int(pr * 2.5)
-                x1 = max(0, px - box_size)
-                y1 = max(0, py - box_size)
-                x2 = min(w, px + box_size)
-                y2 = min(h, py + box_size)
-                if x2 - x1 < 10 or y2 - y1 < 10:
-                    continue
-
-                roi_g   = gray[y1:y2, x1:x2]
-                roi_h   = hsv[y1:y2, x1:x2]
-                roi_bgr = frame[y1:y2, x1:x2]
-                rcx, rcy = px - x1, py - y1
-
-                yy, xx = np.ogrid[:roi_g.shape[0], :roi_g.shape[1]]
-                dist_sq = (xx - rcx) ** 2 + (yy - rcy) ** 2
-
-                core_m  = dist_sq <= (pr * 0.88) ** 2
-                inner_m = dist_sq <= max(2, pr * 0.42) ** 2
-                ring_m  = (dist_sq >= (pr * 1.15) ** 2) & (dist_sq <= (pr * 1.65) ** 2)
-                outer_m = (dist_sq >= (pr * 1.75) ** 2) & (dist_sq <= (pr * 2.45) ** 2)
-
-                if np.count_nonzero(ring_m) < 20 or np.count_nonzero(outer_m) < 20:
-                    continue
-
-                core_v   = float(np.mean(roi_g[core_m]))
-                inner_v  = float(np.mean(roi_g[inner_m]))
-                ring_v   = float(np.mean(roi_g[ring_m]))
-                core_sat = float(np.mean(roi_h[:, :, 1][core_m]))
-                ring_sat = float(np.mean(roi_h[:, :, 1][ring_m]))
-
-                # CHECK 1: Reject dark drill holes / hollow through-holes
-                # Uses absolute intensity fraction (>= 70) instead of Otsu so white bed edges
-                # or specular highlights never cause false rejection of valid metal pads.
-                solid_frac = float(np.mean(roi_g[core_m] >= 70))
-                if inner_v < FID_MIN_INNER_V or solid_frac < FID_MIN_SOLID_FRAC:
-                    continue
-                if inner_v < core_v - 25 and inner_v < 115:
-                    continue
-
-                # CHECK 2: Core must be achromatic metal (low HSV saturation)
-                if core_sat > FID_MAX_CORE_SAT:
-                    continue
-
-                # CHECK 3: 360-degree clearance ring isolation (rejects white bed & metal pads)
-                ring_s_vals = roi_h[:, :, 1][ring_m]
-                ring_g_vals = roi_g[ring_m]
-                non_metal_ring = (ring_s_vals >= 35) & (ring_g_vals < 180)
-                ring_iso_frac = float(np.mean(non_metal_ring))
-                if ring_iso_frac < FID_MIN_RING_ISO:
-                    continue
-
-                # CHECK 4: 4-Quadrant symmetry check (kills false positives on big metal pad edges!)
-                dx_grid = xx - rcx
-                dy_grid = yy - rcy
-                quads = [
-                    ring_m & (dx_grid >= 0) & (dy_grid >= 0),
-                    ring_m & (dx_grid < 0)  & (dy_grid >= 0),
-                    ring_m & (dx_grid >= 0) & (dy_grid < 0),
-                    ring_m & (dx_grid < 0)  & (dy_grid < 0),
-                ]
-                quad_ok = True
-                for q in quads:
-                    if np.count_nonzero(q) >= 8:
-                        q_frac = float(np.mean((roi_h[:, :, 1][q] >= 35) & (roi_g[q] < 180)))
-                        if q_frac < FID_MIN_QUAD_ISO:
-                            quad_ok = False
-                            break
-                if not quad_ok:
-                    continue
-
-                # CHECK 5: Saturation jump from metal core to olive-tan clearance ring
-                sat_jump = ring_sat - core_sat
-                if sat_jump < FID_MIN_SAT_JUMP:
-                    continue
-
-                # CHECK 6: Outer zone must contain green PCB solder mask (allows edge fiducials,
-                # rejects white bed, ring-light glare on bed, and pure metal plates)
-                gr = roi_bgr[:, :, 1].astype(np.int16) - roi_bgr[:, :, 2].astype(np.int16)
-                gb = roi_bgr[:, :, 1].astype(np.int16) - roi_bgr[:, :, 0].astype(np.int16)
-                pcb_green = (gr > 12) & (gb > 5)
-                outer_green_frac = float(np.mean(pcb_green[outer_m]))
-                if outer_green_frac < FID_MIN_OUTER_GREEN:
-                    continue
-
-                # Quality score (higher = cleaner fiducial match)
-                fid_score = (
-                    min(40.0, sat_jump * 0.8)
-                    + ring_iso_frac * 30.0
-                    + outer_green_frac * 20.0
-                    + max(0.0, (core_v - ring_v) * 0.2)
-                    - core_sat * 0.3
+            try:
+                blk = max(31, min(65, int(exp_radius_mm * 1.2 * eff_px_mm) | 1))
+                if blk % 2 == 0:
+                    blk += 1
+                adap = cv2.adaptiveThreshold(
+                    blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, blk, -6
                 )
+                c_contours, _ = cv2.findContours(adap, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                min_c_area = np.pi * (hough_min_r ** 2) * 0.65
+                max_c_area = np.pi * (hough_max_r ** 2) * 1.45
+                for cnt in c_contours or []:
+                    c_area = cv2.contourArea(cnt)
+                    if c_area < min_c_area or c_area > max_c_area:
+                        continue
+                    c_peri = cv2.arcLength(cnt, True)
+                    if c_peri <= 0:
+                        continue
+                    c_circ = (4.0 * np.pi * c_area) / (c_peri * c_peri)
+                    if c_circ < 0.62:
+                        continue
+                    (fx, fy), fr = cv2.minEnclosingCircle(cnt)
+                    fx_full, fy_full, fr_int = int(round(fx + rx1)), int(round(fy + ry1)), int(round(fr))
+                    if fr_int < hough_min_r or fr_int > hough_max_r:
+                        continue
+                    if not any(np.hypot(fx_full - ex, fy_full - ey) < max(12, fr_int * 0.6) for (ex, ey, _) in candidate_list):
+                        candidate_list.append((fx_full, fy_full, fr_int))
+            except Exception:
+                pass
 
-                dx_px = px - cx
-                dy_px = cy - py  # Invert Y: camera Y down → machine Y up
-                dx_mm = round(dx_px / PX_PER_MM, 4)
-                dy_mm = round(dy_px / PX_PER_MM, 4)
-                detected_circles.append({
-                    "pixel_x": int(px), "pixel_y": int(py), "radius": int(pr),
-                    "offset_dx": dx_mm, "offset_dy": dy_mm,
-                    "score": round(fid_score, 1)
-                })
+            if candidate_list:
+                for (raw_px, raw_py, raw_pr) in candidate_list:
+                    rx_p, ry_p, rr_p = refine_fiducial_to_metal_pad(gray, raw_px, raw_py, int(raw_pr))
+                    px, py, pr = rx_p, ry_p, rr_p
+                    if (rx_p, ry_p, rr_p) != (raw_px, raw_py, int(raw_pr)) and rr_p < int(raw_pr) * 0.85:
+                        def _quick_contrast(cx0, cy0, cr0):
+                            b0 = int(cr0 * 1.8)
+                            xa, ya = max(0, cx0 - b0), max(0, cy0 - b0)
+                            xb, yb = min(w, cx0 + b0), min(h, cy0 + b0)
+                            p0 = gray[ya:yb, xa:xb]
+                            if p0.size < 25: return -999.0
+                            yy0, xx0 = np.ogrid[:p0.shape[0], :p0.shape[1]]
+                            dd = np.hypot(xx0 - (cx0 - xa), yy0 - (cy0 - ya))
+                            cz0, rz0 = dd <= cr0 * 0.9, (dd >= cr0 * 1.2) & (dd <= cr0 * 1.65)
+                            if not np.any(cz0) or not np.any(rz0): return -999.0
+                            return float(np.median(p0[cz0])) - float(np.median(p0[rz0]))
+                        if _quick_contrast(rx_p, ry_p, rr_p) < _quick_contrast(raw_px, raw_py, int(raw_pr)) - 4.0:
+                            px, py, pr = raw_px, raw_py, int(raw_pr)
+
+                    if any(np.hypot(px - c["pixel_x"], py - c["pixel_y"]) < max(12, pr * 0.6) for c in detected_circles):
+                        continue
+
+                    box_size = int(pr * 2.5)
+                    x1, y1 = max(0, px - box_size), max(0, py - box_size)
+                    x2, y2 = min(w, px + box_size), min(h, py + box_size)
+                    if x2 - x1 < 5 or y2 - y1 < 5:
+                        continue
+
+                    roi = gray[y1:y2, x1:x2]
+                    roi_cx, roi_cy = px - x1, py - y1
+                    ry_idx, rx_idx = np.ogrid[:roi.shape[0], :roi.shape[1]]
+                    r_dist = np.hypot(rx_idx - roi_cx, ry_idx - roi_cy)
+                    r_ang = np.arctan2(ry_idx - roi_cy, rx_idx - roi_cx)
+
+                    core_zone = r_dist <= (pr * 0.90)
+                    inner_zone = r_dist <= max(2.0, pr * 0.38)
+                    annular_zone = (r_dist >= pr * 0.48) & (r_dist <= pr * 0.90)
+                    edge_rim_zone = (r_dist >= pr * 0.92) & (r_dist <= pr * 1.12)
+                    ring_zone = (r_dist >= pr * 1.20) & (r_dist <= pr * 1.65)
+
+                    if not np.any(core_zone) or not np.any(ring_zone):
+                        continue
+
+                    core_pixels = roi[core_zone]
+                    ring_pixels = roi[ring_zone]
+                    core_mean = float(core_pixels.mean())
+                    core_median = float(np.median(core_pixels))
+                    core_p90 = float(np.percentile(core_pixels, 90))
+                    ring_median = float(np.median(ring_pixels))
+                    edge_rim_v = float(np.mean(roi[edge_rim_zone])) if np.any(edge_rim_zone) else ring_median
+                    inner_core_mean = float(roi[inner_zone].mean()) if np.any(inner_zone) else core_mean
+                    annular_mean = float(roi[annular_zone].mean()) if np.any(annular_zone) else core_mean
+
+                    # CHECK 0: Through-Hole Rejection
+                    if inner_core_mean < 95 and ((inner_core_mean < core_mean - 28) or (annular_mean - inner_core_mean > 26)):
+                        continue
+
+                    # CHECK 1: Core Brightness
+                    if core_median < 55:
+                        continue
+
+                    # CHECK 2: Physical Size Constraint
+                    radius_mm = pr / eff_px_mm
+                    min_allow_r = max(0.17, exp_radius_mm * 0.34)
+                    max_allow_r = min(1.25, exp_radius_mm * 1.55)
+                    if radius_mm < min_allow_r or radius_mm > max_allow_r:
+                        continue
+
+                    # CHECK 3: Local Isolation Contrast (metal pad vs olive clearance ring)
+                    isolation_contrast = core_median - ring_median
+                    if isolation_contrast < 10:
+                        continue
+
+                    # CHECK 4: 8-Sector 360-degree Clearance Ring Check (1.20r - 1.65r)
+                    dark_sectors = 0
+                    adj_bright = 0
+                    prev_bright = False
+                    for s_i in range(8):
+                        a_lo = -np.pi + s_i * (np.pi / 4.0)
+                        a_hi = a_lo + (np.pi / 4.0)
+                        sec_mask = ring_zone & (r_ang >= a_lo) & (r_ang < a_hi)
+                        if np.any(sec_mask):
+                            sec_med = float(np.median(roi[sec_mask]))
+                            is_dark = sec_med < (core_median - 10) and sec_med < 175
+                            if is_dark:
+                                dark_sectors += 1
+                                prev_bright = False
+                            else:
+                                if prev_bright:
+                                    adj_bright += 1
+                                prev_bright = True
+                        else:
+                            dark_sectors += 1
+                            prev_bright = False
+                    if dark_sectors < 7 or adj_bright > 0:
+                        continue
+
+                    # CHECK 5: Ring-Light Reflection, Green Glare & Pure-White Silkscreen Rejection
+                    if core_median > 205 and ring_median > 155:
+                        continue
+                    if core_p90 >= 195 and edge_rim_v >= 122 and (edge_rim_v - ring_median) >= 12:
+                        continue  # Gaussian ring-light LED reflection on glossy solder mask
+
+                    if 0 <= px < w and 0 <= py < h:
+                        c_box = max(2, int(pr * 0.45))
+                        c_x1, c_y1 = max(0, px - c_box), max(0, py - c_box)
+                        c_x2, c_y2 = min(w, px + c_box), min(h, py + c_box)
+                        c_patch = frame[c_y1:c_y2, c_x1:c_x2]
+                        if c_patch.size > 0:
+                            b_c, g_c, r_c = cv2.mean(c_patch)[:3]
+                            if g_c > r_c + 15 and g_c > b_c + 15 and core_mean > 140:
+                                continue  # Glare reflection on green solder mask
+                            if core_median > 205 and r_c > 200 and g_c > 200 and b_c > 200 and abs(r_c - b_c) < 18:
+                                continue  # Pure white silkscreen
+
+                    # CHECK 6: Ring-Relative Solid Fill (handles matte grey pads & shiny HASL domes)
+                    fill_thresh = min(core_median - 6, ring_median + 8)
+                    if float(np.mean(core_pixels > fill_thresh)) < 0.60:
+                        continue
+
+                    # CHECK 7: Connected-Blob Shape & Area Check (kills square pad corners & traces)
+                    seg_thresh = int(max(75, min(195, (core_median + ring_median) * 0.5)))
+                    blurred_roi = cv2.GaussianBlur(roi, (5, 5), 0)
+                    _, thresh = cv2.threshold(blurred_roi, seg_thresh, 255, cv2.THRESH_BINARY)
+                    thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+                    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    if not contours:
+                        continue
+
+                    best_cnt = None
+                    min_dist = float('inf')
+                    for cnt in contours:
+                        if cv2.pointPolygonTest(cnt, (float(roi_cx), float(roi_cy)), False) >= 0:
+                            best_cnt = cnt
+                            break
+                        M = cv2.moments(cnt)
+                        if M["m00"] == 0:
+                            continue
+                        cx_cnt = int(M["m10"] / M["m00"])
+                        cy_cnt = int(M["m01"] / M["m00"])
+                        d = (cx_cnt - roi_cx) ** 2 + (cy_cnt - roi_cy) ** 2
+                        if d < min_dist:
+                            min_dist = d
+                            best_cnt = cnt
+
+                    if best_cnt is None:
+                        continue
+
+                    hull = cv2.convexHull(best_cnt)
+                    area = cv2.contourArea(hull)
+                    perimeter = cv2.arcLength(hull, True)
+                    if perimeter == 0 or area == 0:
+                        continue
+
+                    expected_area = np.pi * (pr * pr)
+                    if (area / max(1.0, expected_area)) > 1.95:
+                        continue  # Connected to larger square pad / copper pour / bed
+
+                    circularity = (4 * np.pi * area) / (perimeter * perimeter)
+                    if circularity < 0.72:
+                        continue
+
+                    _, _, bw, bh = cv2.boundingRect(hull)
+                    if (min(bw, bh) / max(1, max(bw, bh))) < 0.72:
+                        continue
+
+                    (fx_hull, fy_hull), fr_hull = cv2.minEnclosingCircle(hull)
+                    px_geo, py_geo = float(x1 + fx_hull), float(y1 + fy_hull)
+                    if np.hypot(px_geo - px, py_geo - py) <= pr * 0.65 and fr_hull >= max(10.0, pr * 0.6):
+                        px, py, pr = int(round(px_geo)), int(round(py_geo)), int(round(fr_hull))
+                        radius_mm = pr / eff_px_mm
+
+                    dx_px = px_geo - cx if np.hypot(px_geo - px, py_geo - py) <= pr * 0.65 else float(px - cx)
+                    dy_px = cy - (py_geo if np.hypot(px_geo - px, py_geo - py) <= pr * 0.65 else float(py))
+                    dx_mm = round(dx_px / eff_px_mm, 4)
+                    dy_mm = round(dy_px / eff_px_mm, 4)
+
+                    size_score = max(0.0, 1.0 - (abs(radius_mm - exp_radius_mm) / exp_radius_mm) * 2.0)
+                    circ_score = max(0.0, min(1.0, (circularity - 0.55) / 0.45))
+                    contrast_score = max(0.0, min(1.0, max(0.0, isolation_contrast) / 40.0))
+                    prox_score = max(0.0, 1.0 - (np.hypot(dx_mm, dy_mm) / 12.0))
+                    conf = round(float(size_score * 0.40 + circ_score * 0.30 + contrast_score * 0.20 + prox_score * 0.10), 3)
+
+                    detected_circles.append({
+                        "pixel_x": int(px), "pixel_y": int(py), "radius": int(pr),
+                        "offset_dx": dx_mm, "offset_dy": dy_mm,
+                        "confidence": conf, "radius_mm": round(radius_mm, 3)
+                    })
 
             if detected_circles:
-                # Best circle = closest to crosshair among high-confidence candidates
-                current_best = min(
-                    detected_circles,
-                    key=lambda c: (abs(c["offset_dx"]) + abs(c["offset_dy"])) - c.get("score", 0) * 0.01
-                )
-
-                # --- ANTI-JITTER EMA FILTER ---
+                lock_decay_frames = 0
+                best_candidate = max(detected_circles, key=lambda c: c["confidence"])
                 if sticky_best_circle is not None:
-                    dist = ((current_best["pixel_x"] - sticky_best_circle["pixel_x"])**2 +
-                            (current_best["pixel_y"] - sticky_best_circle["pixel_y"])**2)**0.5
-
-                    if dist < 20.0:
-                        alpha = 0.5
-                        best_circle = {
-                            "pixel_x": int(alpha * current_best["pixel_x"] + (1 - alpha) * sticky_best_circle["pixel_x"]),
-                            "pixel_y": int(alpha * current_best["pixel_y"] + (1 - alpha) * sticky_best_circle["pixel_y"]),
-                            "radius": int(alpha * current_best["radius"] + (1 - alpha) * sticky_best_circle["radius"])
-                        }
-                        dx_px = best_circle["pixel_x"] - cx
-                        dy_px = cy - best_circle["pixel_y"]
-                        best_circle["offset_dx"] = round(dx_px / PX_PER_MM, 4)
-                        best_circle["offset_dy"] = round(dy_px / PX_PER_MM, 4)
+                    nearby = [c for c in detected_circles if np.hypot(c["pixel_x"] - sticky_best_circle["pixel_x"],
+                                                                     c["pixel_y"] - sticky_best_circle["pixel_y"]) < 60.0]
+                    if nearby:
+                        local_best = max(nearby, key=lambda c: c["confidence"])
+                        current_best = best_candidate if best_candidate["confidence"] > local_best["confidence"] + 0.15 else local_best
                     else:
-                        best_circle = current_best
+                        current_best = best_candidate
                 else:
-                    best_circle = current_best
+                    current_best = best_candidate
+
+                is_locked = current_best["confidence"] >= 0.55
+                if sticky_best_circle is not None and np.hypot(current_best["pixel_x"] - sticky_best_circle["pixel_x"],
+                                                               current_best["pixel_y"] - sticky_best_circle["pixel_y"]) < 3.0:
+                    alpha = 0.85
+                    best_circle = {
+                        "pixel_x": int(alpha * current_best["pixel_x"] + (1 - alpha) * sticky_best_circle["pixel_x"]),
+                        "pixel_y": int(alpha * current_best["pixel_y"] + (1 - alpha) * sticky_best_circle["pixel_y"]),
+                        "radius": int(alpha * current_best["radius"] + (1 - alpha) * sticky_best_circle["radius"]),
+                        "confidence": current_best["confidence"],
+                        "locked": is_locked,
+                    }
+                    dx_px = best_circle["pixel_x"] - cx
+                    dy_px = cy - best_circle["pixel_y"]
+                    best_circle["offset_dx"] = round(dx_px / eff_px_mm, 4)
+                    best_circle["offset_dy"] = round(dy_px / eff_px_mm, 4)
+                else:
+                    best_circle = {**current_best, "locked": is_locked}
 
                 sticky_best_circle = best_circle
                 offset_dx = best_circle["offset_dx"]
                 offset_dy = best_circle["offset_dy"]
+                locked_state = is_locked
+                conf_state = best_circle["confidence"]
+            elif sticky_best_circle is not None and lock_decay_frames < 6:
+                lock_decay_frames += 1
+                best_circle = sticky_best_circle
+                offset_dx = best_circle["offset_dx"]
+                offset_dy = best_circle["offset_dy"]
+                locked_state = bool(best_circle.get("locked", False))
+                conf_state = best_circle.get("confidence", 0.7)
             else:
                 sticky_best_circle = None
+                lock_decay_frames = 0
+                locked_state = False
+                conf_state = 0.0
 
         with state_lock:
             shared_state["circles"]     = detected_circles
             shared_state["best_circle"] = best_circle
             shared_state["offset_dx"]   = offset_dx
             shared_state["offset_dy"]   = offset_dy
+            shared_state["locked"]      = locked_state
+            shared_state["confidence"]  = conf_state
             shared_state["sharpness"]   = round(sharpness, 2)
 
         time.sleep(DETECTION_INTERVAL)
@@ -465,28 +726,62 @@ def annotate_frame(frame: np.ndarray) -> np.ndarray:
         offset_dy   = shared_state["offset_dy"]
         sharpness   = shared_state["sharpness"]
         detecting   = shared_state["detecting"]
+        locked      = shared_state.get("locked", False)
+        confidence  = shared_state.get("confidence", 0.0)
+
+    # ── High-Speed Per-Frame Target Lock ──────────────────────────
+    if detecting and best_circle is not None:
+        last_x = best_circle["pixel_x"]
+        last_y = best_circle["pixel_y"]
+        pr = best_circle.get("radius", 20)
+        gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        geo = get_pad_geometric_center(gray_frame, last_x, last_y, pr)
+        if geo is not None:
+            best_circle = dict(best_circle)
+            best_circle["pixel_x"] = int(round(geo[0]))
+            best_circle["pixel_y"] = int(round(geo[1]))
+            best_circle["radius"]  = int(round(geo[2]))
+            eff_px_mm = get_effective_px_per_mm(w)
+            offset_dx = round((geo[0] - cx) / eff_px_mm, 4)
+            offset_dy = round((cy - geo[1]) / eff_px_mm, 4)
+            best_circle["offset_dx"] = offset_dx
+            best_circle["offset_dy"] = offset_dy
+            with state_lock:
+                shared_state["best_circle"] = best_circle
+                shared_state["offset_dx"]   = offset_dx
+                shared_state["offset_dy"]   = offset_dy
 
     # ── Detected Circles ──────────────────────────────────────────
-    # Draw all alternative raw circles in orange
     for c in circles:
         px, py, pr = c["pixel_x"], c["pixel_y"], c["radius"]
         is_best = (best_circle is not None and
-                   px == best_circle["pixel_x"] and py == best_circle["pixel_y"])
-        # We handle best_circle separately below so EMA smoothed coords are drawn
+                   abs(px - best_circle["pixel_x"]) < 5 and abs(py - best_circle["pixel_y"]) < 5)
         if not is_best:
-            cv2.circle(out, (px, py), pr, (0, 150, 255), 1)
-            cv2.circle(out, (px, py), 3, (0, 150, 255), -1)
+            cv2.circle(out, (px, py), pr, (0, 140, 240), 1)
 
-    # Draw the primary tracking circle in green
+    # Draw the primary tracking circle with lock brackets
     if best_circle is not None:
         bx, by, br = best_circle["pixel_x"], best_circle["pixel_y"], best_circle["radius"]
         cv2.circle(out, (bx, by), br, (0, 255, 0), 2)
         cv2.circle(out, (bx, by), 3, (0, 255, 0), -1)
 
+        b_len = 10
+        pad = 6
+        bracket_color = (0, 255, 0) if locked else (0, 220, 255)
+        cv2.line(out, (bx - br - pad, by - br - pad), (bx - br - pad + b_len, by - br - pad), bracket_color, 2)
+        cv2.line(out, (bx - br - pad, by - br - pad), (bx - br - pad, by - br - pad + b_len), bracket_color, 2)
+        cv2.line(out, (bx + br + pad, by - br - pad), (bx + br + pad - b_len, by - br - pad), bracket_color, 2)
+        cv2.line(out, (bx + br + pad, by - br - pad), (bx + br + pad, by - br - pad + b_len), bracket_color, 2)
+        cv2.line(out, (bx - br - pad, by + br + pad), (bx - br - pad + b_len, by + br + pad), bracket_color, 2)
+        cv2.line(out, (bx - br - pad, by + br + pad), (bx - br - pad, by + br + pad - b_len), bracket_color, 2)
+        cv2.line(out, (bx + br + pad, by + br + pad), (bx + br + pad - b_len, by + br + pad), bracket_color, 2)
+        cv2.line(out, (bx + br + pad, by + br + pad), (bx + br + pad, by + br + pad - b_len), bracket_color, 2)
+
     # ── Offset HUD ───────────────────────────────────────────────
     if detecting and best_circle:
+        lock_txt = f"LOCKED: TARGET ({int(confidence * 100)}%)" if locked else f"TRACKING: TARGET ({int(confidence * 100)}%)"
         hud_txt = [
-            f"TARGET",
+            lock_txt,
             f"dx: {offset_dx:+.3f} mm",
             f"dy: {offset_dy:+.3f} mm",
         ]

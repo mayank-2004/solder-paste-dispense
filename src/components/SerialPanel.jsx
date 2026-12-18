@@ -104,7 +104,7 @@ export default function SerialPanel({
       const trimmed = line.trim();
 
       // Show ALL lines in console — position lines shown dimmed so they don't dominate
-      const isStatusPos = trimmed.match(/^X\s*:/i) || trimmed.match(/^MPos:/);
+      const isStatusPos = trimmed.match(/^X\s*:/i) || trimmed.match(/^MPos:/) || trimmed.startsWith('<');
       setConsoleLines((prev) => [
         ...prev,
         { text: `[${ts}] ${trimmed}`, dim: !!isStatusPos }
@@ -276,7 +276,7 @@ export default function SerialPanel({
   };
 
 
-  // ── M114 status polling ──────────────────────────────────────────────────────
+  // ── GRBL '?' real-time status polling ──────────────────────────────────────
   const stopStatusQuery = () => {
     if (statusQueryIntervalRef.current) {
       clearInterval(statusQueryIntervalRef.current);
@@ -290,7 +290,11 @@ export default function SerialPanel({
     statusQueryIntervalRef.current = setInterval(async () => {
       if (window.pauseSerialPolling) return;
       try {
-        await window.serial.writeLine('M114');
+        if (window.serial.writeRaw) {
+          await window.serial.writeRaw('?');
+        } else {
+          await window.serial.writeLine('?');
+        }
         consecutiveFailures = 0;
       } catch {
         consecutiveFailures++;
@@ -300,7 +304,7 @@ export default function SerialPanel({
           // main.js will emit serial:disconnected — onDisconnect handler will clean up
         }
       }
-    }, 500);
+    }, 300);
   };
 
   // ── Manual G-code send ───────────────────────────────────────────────────────

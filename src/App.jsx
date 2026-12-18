@@ -1650,20 +1650,55 @@ export default function App() {
   const onClearAll = () => { setFiducials(prev => prev.map(f => ({ ...f, design: null, machine: null }))); setXf(null); };
 
   // Auto-advance arm dropdown after each successful fiducial save.
-  // Sequence: rail fiducials first (R1→R2→…), then local fiducials (F1→F2→…).
+  // Sequence: rail fiducials first (R1→R2→…), then Board 1 (F1→F2→…), then Board 2..N.
   // Skips slots that already have a machine coord; disarms when all are filled.
   const onAdvanceArmedFid = useCallback((justSavedId) => {
-    setFidActiveId(currentId => {
-      const sequence = [
-        ...panelRailFiducials.map(f => ({ ...f, _isRail: true })),
-        ...fiducials.map(f => ({ ...f, _isRail: false })),
-      ];
-      const justSavedIdx = sequence.findIndex(f => f.id === justSavedId);
-      if (justSavedIdx === -1) return currentId;
-      const nextFid = sequence.slice(justSavedIdx + 1).find(f => !f.machine);
-      return nextFid ? nextFid.id : null;
-    });
-  }, [panelRailFiducials, fiducials]);
+    if (!justSavedId) { setFidActiveId(null); return; }
+    const railIdx = panelRailFiducials.findIndex(f => f.id === justSavedId);
+    if (railIdx >= 0) {
+      const nextRail = panelRailFiducials.slice(railIdx + 1).find(f => !f.machine);
+      if (nextRail) {
+        setFidActiveId(nextRail.id);
+        return;
+      }
+      // All rail fiducials done — advance to first unfilled fiducial on Board 1 (or any board)
+      for (let bIdx = 0; bIdx < panelBoards.length; bIdx++) {
+        const nextBoardFid = (panelBoards[bIdx].fiducials || []).find(f => f.design && !f.machine);
+        if (nextBoardFid) {
+          setActiveBoardIndex(bIdx);
+          setFidActiveId(nextBoardFid.id);
+          return;
+        }
+      }
+      setFidActiveId(null);
+      return;
+    }
+
+    // Saved a local board fiducial: check remaining fiducials on active board first
+    const curBIdx = activeBoardIndexRef.current;
+    const curFids = panelBoards[curBIdx]?.fiducials || [];
+    const savedIdx = curFids.findIndex(f => f.id === justSavedId);
+    const nextOnBoard = savedIdx >= 0
+      ? curFids.slice(savedIdx + 1).find(f => f.design && !f.machine)
+      : curFids.find(f => f.design && !f.machine && f.id !== justSavedId);
+    if (nextOnBoard) {
+      setFidActiveId(nextOnBoard.id);
+      return;
+    }
+
+    // Current board finished — advance to next board in panel that still has unfilled fiducials
+    for (let bIdx = 0; bIdx < panelBoards.length; bIdx++) {
+      if (bIdx === curBIdx) continue;
+      const nextBoardFid = (panelBoards[bIdx].fiducials || []).find(f => f.design && !f.machine);
+      if (nextBoardFid) {
+        setActiveBoardIndex(bIdx);
+        setFidActiveId(nextBoardFid.id);
+        return;
+      }
+    }
+
+    setFidActiveId(null);
+  }, [panelRailFiducials, panelBoards, setActiveBoardIndex]);
 
   const onSolve2 = () => {
     const P = fiducials.filter(f => f.design && f.machine);
@@ -1711,16 +1746,15 @@ export default function App() {
     setXf(T);
   }, [fiducials]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Auto-solve panel rail transform once ALL rail fiducials have machine coords ──
+  // ── Auto-solve panel rail transform as soon as 2+ rail fiducials have machine coords ──
   useEffect(() => {
-    const withDesign = panelRailFiducials.filter(f => f.design);
-    if (withDesign.length < 2) return;
-    if (!withDesign.every(f => f.machine)) return;
-    const T = withDesign.length >= 4
-      ? fitHomography(withDesign.map(f => f.design), withDesign.map(f => f.machine))
-      : withDesign.length >= 3
-        ? fitAffine(withDesign.map(f => f.design), withDesign.map(f => f.machine))
-        : fitSimilarity(withDesign.map(f => f.design), withDesign.map(f => f.machine));
+    const solved = panelRailFiducials.filter(f => f.design && f.machine);
+    if (solved.length < 2) return;
+    const T = solved.length >= 4
+      ? fitHomography(solved.map(f => f.design), solved.map(f => f.machine))
+      : solved.length >= 3
+        ? fitAffine(solved.map(f => f.design), solved.map(f => f.machine))
+        : fitSimilarity(solved.map(f => f.design), solved.map(f => f.machine));
     setPanelXf(T);
   }, [panelRailFiducials]); // eslint-disable-line react-hooks/exhaustive-deps
 

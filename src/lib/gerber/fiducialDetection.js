@@ -304,7 +304,7 @@ export function analyzeFiducialsWithRails(layers, side = 'top') {
           maskDiameter: matchingMask.diameter,
           ratio: matchingMask.diameter / cu.diameter
         });
-        console.log(`  cross-match: cu=(${cu.x.toFixed(2)},${cu.y.toFixed(2)}) dia=${cu.diameter.toFixed(2)}, mask dia=${matchingMask.diameter.toFixed(2)}, ratio=${(matchingMask.diameter / cu.diameter).toFixed(1)}`);
+        // console.log(`  cross-match: cu=(${cu.x.toFixed(2)},${cu.y.toFixed(2)}) dia=${cu.diameter.toFixed(2)}, mask dia=${matchingMask.diameter.toFixed(2)}, ratio=${(matchingMask.diameter / cu.diameter).toFixed(1)}`);
       }
     }
     // Test points can also have an oversized mask opening. Fiducials normally

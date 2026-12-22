@@ -3,7 +3,7 @@ import JSZip from "jszip";
 import { identifyLayers } from "../lib/gerber/identifyLayers.js";
 import { stackupToSvg } from "../lib/gerber/stackupToSvg.js";
 import { extractPadsMm, extractPadsWithPanel } from "../lib/gerber/extractPads.js";
-import { analyzeFiducialsWithRails } from "../lib/gerber/fiducialDetection.js";
+import { analyzeFiducialsWithRails, inferPanelGridFromFiducials } from "../lib/gerber/fiducialDetection.js";
 import { detectPcbOrigins } from "../lib/gerber/originDetection.js";
 import { extractBoardOutline } from "../lib/gerber/boardOutline.js";
 import { LayerDataExtractor } from "../lib/gerber/layerDataExtractor.js";
@@ -100,7 +100,17 @@ export function useGerberFiles() {
       parsedSide = ls[pi].side === 'bottom' ? 'bottom' : 'top';
     }
 
-    const { localFiducials: detectedFiducials, railFiducials: detectedRailFiducials } = analyzeFiducialsWithRails(ls);
+    let { localFiducials: detectedFiducials, railFiducials: detectedRailFiducials } = analyzeFiducialsWithRails(ls);
+
+    // If Gerber was exported as a flat panel (no %SR commands), infer the grid from repeating fiducials
+    if (!detectedPanelGrid && detectedFiducials.length >= 4) {
+      const inferred = inferPanelGridFromFiducials(detectedFiducials);
+      if (inferred) {
+        detectedPanelGrid = inferred.panelGrid;
+        detectedFiducials = inferred.baseFiducials;
+        console.log(`✅ Inferred ${detectedPanelGrid.dimX}×${detectedPanelGrid.dimY} panel grid from fiducials (stepX=${detectedPanelGrid.stepX}mm, stepY=${detectedPanelGrid.stepY}mm, ${detectedFiducials.length} fiducials/board)`);
+      }
+    }
 
     const unrecognized = read.filter(r => !ls.some(l => l.filename === r.name));
     if (unrecognized.length > 0) console.warn('Unrecognized files (skipped):', unrecognized.map(r => r.name));

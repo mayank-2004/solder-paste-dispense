@@ -151,8 +151,8 @@ export class DispensingSequencer {
       xf,
       applyXf,
       toolOffset = { dx: 0, dy: 0 },
-      valveOnCmd = 'M8',    // ESP32 GRBL: Coolant ON  → D8 HIGH → 983A valve OPEN
-      valveOffCmd = 'M9',   // ESP32 GRBL: Coolant OFF → D8 LOW  → 983A valve CLOSE
+      valveOnCmd = 'M3 S255', // RAMPS 1.4 GRBL: Servo D4 HIGH → 983A valve OPEN
+      valveOffCmd = 'M5',     // RAMPS 1.4 GRBL: Servo D4 LOW  → 983A valve CLOSE
       dispenseHeight = 0.5,     // mm above board to dispense
       side = 'top',             // current board side
       boardWidth = 0            // for mirroring
@@ -211,7 +211,7 @@ export class DispensingSequencer {
       const dwellTime = this.calculateDwellTime(pad, pressureSettings);
 
       gcode.push(`${valveOnCmd} ; Valve ON`);
-      gcode.push(`G4 P${dwellTime} ; Dwell (dispense) for ${dwellTime}ms`);
+      gcode.push(`G4 P${(Math.max(0, dwellTime) / 1000).toFixed(3)} ; Dwell (dispense) for ${dwellTime}ms`);
       gcode.push(`${valveOffCmd} ; Valve OFF`);
 
       // Lift to safe height
@@ -222,7 +222,7 @@ export class DispensingSequencer {
     // Return to home completely
     gcode.push('; --- Job Finished ---');
     gcode.push(`G1 X0 Y0 F${travelSpeed} ; Return home`);
-    gcode.push('M84 ; Disable steppers');
+    gcode.push('; Job complete (GRBL steppers idle per $1)');
 
 
     return gcode.join('\n');
@@ -313,17 +313,18 @@ export class DispensingSequencer {
    */
   calculateDwellTime(pad, pressureSettings) {
     const area = this.calculatePadArea(pad);
-    const baseDwell = pressureSettings.customDwellTime || 120;
+    const baseDwell = pressureSettings.customDwellTime || 250;
 
     // Assume the UI "Base Dwell Time" targets a standardized 1.0 mm² pad size reference.
     const referenceAreaSqMm = 1.0;
 
-    // Precise linear mathematical scaling based on physical area
+    // Scale linearly by pad surface area
     let calculatedDwell = baseDwell * (area / referenceAreaSqMm);
 
-    // Provide sensible physical bounds to prevent machine stutters or ridiculous paste overflow
-    calculatedDwell = Math.max(20, calculatedDwell);       // absolute minimum 20ms valve fire time
-    calculatedDwell = Math.min(baseDwell * 5, calculatedDwell); // maximum 5x the base time
+    // Pneumatic 983A floor: at least 120ms so solenoid/air pressure builds and paste flows.
+    // Upper cap allows larger dot pads to stay open proportionally longer.
+    calculatedDwell = Math.max(120, calculatedDwell);
+    calculatedDwell = Math.min(baseDwell * 6, calculatedDwell);
 
     return Math.round(calculatedDwell);
   }

@@ -539,3 +539,96 @@ function mergeFiducials(layerFiducials) {
   merged.sort((a, b) => b.confidence - a.confidence);
   return merged.map((f, i) => ({ ...f, id: `F${i + 1}` }));
 }
+
+/**
+ * Infers a rectangular panel grid (dimX, dimY, stepX, stepY) and the base
+ * Board 1 fiducials from a flat panelized Gerber's repeating fiducial coordinates
+ * (used when the Gerber lacks %SR Step-and-Repeat commands).
+ *
+ * Returns { panelGrid, baseFiducials } or null if no regular panel grid is found.
+ */
+export function inferPanelGridFromFiducials(fiducials) {
+  if (!fiducials || fiducials.length < 4) return null;
+
+  const TOL = 0.25; // mm matching tolerance
+
+  // 1. Find smallest positive X pitch between fiducials on the same Y row
+  let stepX = 0;
+  for (let i = 0; i < fiducials.length; i++) {
+    for (let j = i + 1; j < fiducials.length; j++) {
+      if (Math.abs(fiducials[i].y - fiducials[j].y) < TOL) {
+        const dx = Math.abs(fiducials[i].x - fiducials[j].x);
+        if (dx > 5.0 && (stepX === 0 || dx < stepX)) {
+          stepX = dx;
+        }
+      }
+    }
+  }
+
+  // 2. Find smallest positive Y pitch between fiducials on the same X column
+  let stepY = 0;
+  for (let i = 0; i < fiducials.length; i++) {
+    for (let j = i + 1; j < fiducials.length; j++) {
+      if (Math.abs(fiducials[i].x - fiducials[j].x) < TOL) {
+        const dy = Math.abs(fiducials[i].y - fiducials[j].y);
+        if (dy > 5.0 && (stepY === 0 || dy < stepY)) {
+          stepY = dy;
+        }
+      }
+    }
+  }
+
+  if (stepX === 0 && stepY === 0) return null;
+
+  // 3. Base (Board 1) fiducials are those with NO predecessor at (x - stepX, y) or (x, y - stepY)
+  const hasMatch = (tx, ty) =>
+    fiducials.some(f => Math.abs(f.x - tx) < TOL && Math.abs(f.y - ty) < TOL);
+
+  const baseRaw = fiducials.filter(f => {
+    const hasLeft = stepX > 0 && hasMatch(f.x - stepX, f.y);
+    const hasBelow = stepY > 0 && hasMatch(f.x, f.y - stepY);
+    return !hasLeft && !hasBelow;
+  });
+
+  if (baseRaw.length === 0 || baseRaw.length >= fiducials.length) return null;
+
+  // 4. Determine dimX and dimY by stepping from the first base fiducial
+  const anchor = baseRaw[0];
+  let dimX = 1;
+  if (stepX > 0) {
+    while (hasMatch(anchor.x + dimX * stepX, anchor.y)) dimX++;
+  }
+  let dimY = 1;
+  if (stepY > 0) {
+    while (hasMatch(anchor.x, anchor.y + dimY * stepY)) dimY++;
+  }
+
+  if (dimX * dimY <= 1) return null;
+
+  // 5. Verify every grid cell has all base fiducials and total count matches
+  if (dimX * dimY * baseRaw.length !== fiducials.length) return null;
+  for (let j = 0; j < dimY; j++) {
+    for (let i = 0; i < dimX; i++) {
+      for (const b of baseRaw) {
+        if (!hasMatch(b.x + i * stepX, b.y + j * stepY)) {
+          return null;
+        }
+      }
+    }
+  }
+
+  // Sort base fiducials bottom-to-top, left-to-right and re-number F1..FN
+  const baseFiducials = [...baseRaw]
+    .sort((a, b) => Math.abs(a.y - b.y) < 1.0 ? a.x - b.x : a.y - b.y)
+    .map((f, idx) => ({ ...f, id: `F${idx + 1}` }));
+
+  return {
+    panelGrid: {
+      dimX,
+      dimY,
+      stepX: parseFloat(stepX.toFixed(4)),
+      stepY: parseFloat(stepY.toFixed(4)),
+    },
+    baseFiducials,
+  };
+}

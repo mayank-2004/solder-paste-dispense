@@ -70,7 +70,9 @@ export function jogRel({ dx, dy, dz, dr, feed }, axisMap = defaultAxisMap) {
 }
 
 export function dwell(ms = 50) {
-  return [`G4 P${Math.max(0, Math.round(ms))}`];
+  // GRBL G4 P parameter is in SECONDS (e.g. 250 ms -> G4 P0.250)
+  const sec = (Math.max(0, Number(ms) || 0) / 1000).toFixed(3);
+  return [`G4 P${sec}`];
 }
 
 function fmt(n) {
@@ -85,8 +87,8 @@ export function dispensePoint({
   feedXY = 1500,
   feedZ = 500,
   dwellMs = 0,
-  valveOnCmd = 'M8',    // ESP32 GRBL: Coolant ON  → D8 HIGH → 983A valve OPEN
-  valveOffCmd = 'M9',   // ESP32 GRBL: Coolant OFF → D8 LOW  → 983A valve CLOSE
+  valveOnCmd = 'M3 S255', // RAMPS 1.4 GRBL: Servo D4 HIGH → 983A valve OPEN
+  valveOffCmd = 'M5',     // RAMPS 1.4 GRBL: Servo D4 LOW  → 983A valve CLOSE
   axisMap = defaultAxisMap
 }) {
   const cmds = [];
@@ -128,8 +130,9 @@ export function dispenseBead({
   feedXY = 1500,
   feedZ = 500,
   feedBead = 500,
-  valveOnCmd = 'M8',    // ESP32 GRBL: Coolant ON  → D8 HIGH → 983A valve OPEN
-  valveOffCmd = 'M9',   // ESP32 GRBL: Coolant OFF → D8 LOW  → 983A valve CLOSE
+  preFlowMs = 0,
+  valveOnCmd = 'M3 S255', // RAMPS 1.4 GRBL: Servo D4 HIGH → 983A valve OPEN
+  valveOffCmd = 'M5',     // RAMPS 1.4 GRBL: Servo D4 LOW  → 983A valve CLOSE
   axisMap = defaultAxisMap
 }) {
   const cmds = [];
@@ -146,6 +149,8 @@ export function dispenseBead({
   cmds.push(...moveAbs({ z: zWork, feed: feedZ }, axisMap));
   // Valve ON
   cmds.push(valveOnCmd);
+  // Brief pre-flow dwell so air pressure builds before sweeping
+  if (preFlowMs > 0) cmds.push(...dwell(preFlowMs));
   // Sweep to bead end with valve open
   cmds.push(...moveAbs({ x: endX, y: endY, feed: feedBead }, axisMap));
   // Valve OFF

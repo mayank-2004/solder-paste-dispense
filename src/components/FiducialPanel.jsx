@@ -152,15 +152,53 @@ export default function FiducialPanel({
         <button className={`btn ${pickMode ? "" : "secondary"}`} onClick={togglePickMode} style={{ whiteSpace: "nowrap" }}>
           {pickMode ? "Pick/Drag fiducials: ON" : "Pick/Drag fiducials"}
         </button>
-        <select value={activeId ?? ""} onChange={(e) => setActiveId(e.target.value || null)} style={{ minWidth: 150, flex: 1 }}>
+        <select
+          value={
+            !activeId
+              ? ""
+              : panelRailFiducials.some(r => r.id === activeId)
+                ? `rail::${activeId}`
+                : `board::${activeBoardIndex}::${activeId}`
+          }
+          onChange={(e) => {
+            const val = e.target.value;
+            if (!val) {
+              setActiveId(null);
+              return;
+            }
+            if (val.startsWith("rail::")) {
+              setActiveId(val.slice(6));
+            } else if (val.startsWith("board::")) {
+              const [, bIdxStr, fId] = val.split("::");
+              const bIdx = parseInt(bIdxStr, 10);
+              if (setActiveBoardIndex && !Number.isNaN(bIdx)) setActiveBoardIndex(bIdx);
+              setActiveId(fId);
+            }
+          }}
+          style={{ minWidth: 150, flex: 1 }}
+        >
           <option value="">(select to arm)</option>
-          {fiducials.map(f => <option key={f.id} value={f.id}>{f.id}</option>)}
           {panelRailFiducials.length > 0 && (
-            <>
-              <option disabled>── Rail ──</option>
-              {panelRailFiducials.map(f => <option key={f.id} value={f.id}>{f.id} (Rail)</option>)}
-            </>
+            <optgroup label="── Rail Fiducials ──">
+              {panelRailFiducials.map(f => (
+                <option key={`rail-${f.id}`} value={`rail::${f.id}`}>
+                  {f.id} (Rail)
+                </option>
+              ))}
+            </optgroup>
           )}
+          {(panelBoards && panelBoards.length > 0 ? panelBoards : [{ id: 1, name: "Board 1", fiducials }]).map((board, bIdx) => {
+            const bName = board.name || `Board ${bIdx + 1}`;
+            return (
+              <optgroup key={`grp-${board.id || bIdx}`} label={bName}>
+                {(board.fiducials || []).map(f => (
+                  <option key={`b${bIdx}-${f.id}`} value={`board::${bIdx}::${f.id}`}>
+                    {bName} - {f.id}
+                  </option>
+                ))}
+              </optgroup>
+            );
+          })}
         </select>
       </div>
 
@@ -188,49 +226,153 @@ export default function FiducialPanel({
         </label>
       </div>
 
-      <table className="kv small">
-        <thead>
-          <tr>
-            <th>Fiducial</th>
-            <th>Design (mm)</th>
-            <th>Machine (mm)</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
-          {fiducials.map(f => (
-            <tr key={f.id}>
-              <td>
-                <span style={{ display: "inline-block", width: 10, height: 10, background: f.color, borderRadius: 4, marginRight: 6 }} />
-                <strong>{f.id}</strong>{activeId === f.id ? " (armed)" : ""}
-                {f.confidence && <span style={{ fontSize: '0.8em', color: '#666' }}> ({Math.round(f.confidence * 100)}%)</span>}
-              </td>
-              <td>
-                {f.design ? `X ${f.design.x}, Y ${f.design.y}` : <em>— click/drag on PCB —</em>}
-              </td>
-              <td>
-                <div className="flex-row" style={{ gap: 6, alignItems: 'center' }}>
-                  <input className="in sm" placeholder="Mx"
-                    value={f.machine?.x ?? ""} onChange={(e) => onInputMachine(f.id, { x: parseFloat(e.target.value), y: f.machine?.y })} />
-                  <input className="in sm" placeholder="My"
-                    value={f.machine?.y ?? ""} onChange={(e) => onInputMachine(f.id, { x: f.machine?.x, y: parseFloat(e.target.value) })} />
-                  {f.machine && onClearMachine && (
-                    <button 
-                      className="btn icon-btn" 
-                      style={{ padding: '0px 6px', fontSize: '16px', background: 'transparent', border: 'none', color: '#ff4d4f', cursor: 'pointer', lineHeight: 1 }}
-                      title="Clear Machine Coordinates" 
-                      onClick={() => onClearMachine(f.id)}
-                    >
-                      ×
-                    </button>
-                  )}
-                </div>
-              </td>
-              <td><button className="btn secondary" onClick={() => onClearOne(f.id)}>Clear</button></td>  
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      {(panelBoards && panelBoards.length > 0 ? panelBoards : [{ id: 1, name: 'Board 1', offsetX: 0, offsetY: 0, fiducials }]).map((board, bIdx) => {
+        const bFids = board.fiducials || [];
+        const totalCount = bFids.length;
+        const capturedCount = bFids.filter(f => f.machine && Number.isFinite(f.machine.x) && Number.isFinite(f.machine.y)).length;
+        const isComplete = totalCount > 0 && capturedCount >= totalCount;
+        const isActiveBoard = bIdx === activeBoardIndex;
+
+        const updateBoardFid = (fidId, updater) => {
+          if (bIdx === activeBoardIndex && !setPanelBoards) return;
+          if (setPanelBoards) {
+            setPanelBoards(prev => prev.map((b, i) => i === bIdx
+              ? { ...b, fiducials: (b.fiducials || []).map(f => f.id === fidId ? updater(f) : f) }
+              : b
+            ));
+          }
+        };
+
+        return (
+          <div
+            key={board.id || bIdx}
+            onClick={() => setActiveBoardIndex && setActiveBoardIndex(bIdx)}
+            style={{
+              marginBottom: 12,
+              padding: 12,
+              borderRadius: 8,
+              border: `1px solid ${isActiveBoard ? '#2ea8ff55' : '#30363d'}`,
+              background: '#0d1117',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <div>
+                <strong style={{ color: '#58a6ff', fontSize: '1.0em' }}>{board.name || `Board ${bIdx + 1}`}</strong>
+                <span style={{ marginLeft: 8, fontSize: '0.82em', color: '#8b949e' }}>
+                  (Offset: X {Number(board.offsetX ?? 0).toFixed(4).replace(/\.?0+$/, '')} mm, Y {Number(board.offsetY ?? 0).toFixed(4).replace(/\.?0+$/, '')} mm)
+                </span>
+              </div>
+              <span style={{
+                padding: '2px 10px',
+                borderRadius: 12,
+                fontSize: '0.78em',
+                fontWeight: 600,
+                border: `1px solid ${isComplete ? '#2ea043' : '#d29922'}`,
+                background: isComplete ? 'rgba(46,160,67,0.12)' : 'rgba(210,153,34,0.12)',
+                color: isComplete ? '#3fb950' : '#e3b341',
+              }}>
+                {isComplete ? `✅ Ready (${capturedCount}/${totalCount} captured)` : `⏳ Pending (${capturedCount}/${totalCount} captured)`}
+              </span>
+            </div>
+
+            <table className="kv small" style={{ width: '100%' }}>
+              <thead>
+                <tr>
+                  <th>FIDUCIAL</th>
+                  <th>DESIGN (MM)</th>
+                  <th>MACHINE (MM)</th>
+                  <th>COMPARISON (Δ / OFFSET)</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {bFids.map(f => {
+                  const hasMach = f.machine && Number.isFinite(f.machine.x) && Number.isFinite(f.machine.y);
+                  return (
+                    <tr key={f.id}>
+                      <td>
+                        <span style={{ display: "inline-block", width: 10, height: 10, background: f.color || '#2ea8ff', borderRadius: 4, marginRight: 6 }} />
+                        <strong>{f.id}</strong>{isActiveBoard && activeId === f.id ? " (armed)" : ""}
+                        {f.confidence && <span style={{ fontSize: '0.8em', color: '#8b949e' }}> ({Math.round(f.confidence * 100)}%)</span>}
+                      </td>
+                      <td style={{ fontFamily: 'monospace' }}>
+                        {f.design ? `X ${Number(f.design.x).toFixed(3)}, Y ${Number(f.design.y).toFixed(3)}` : <em>— click/drag on PCB —</em>}
+                      </td>
+                      <td>
+                        <div className="flex-row" style={{ gap: 6, alignItems: 'center' }}>
+                          <input
+                            className="in sm"
+                            placeholder="Mx"
+                            value={f.machine?.x ?? ""}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value);
+                              if (bIdx === activeBoardIndex && onInputMachine) {
+                                onInputMachine(f.id, { x: val, y: f.machine?.y });
+                              } else {
+                                updateBoardFid(f.id, old => ({ ...old, machine: { x: val, y: old.machine?.y } }));
+                              }
+                            }}
+                          />
+                          <input
+                            className="in sm"
+                            placeholder="My"
+                            value={f.machine?.y ?? ""}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value);
+                              if (bIdx === activeBoardIndex && onInputMachine) {
+                                onInputMachine(f.id, { x: f.machine?.x, y: val });
+                              } else {
+                                updateBoardFid(f.id, old => ({ ...old, machine: { x: old.machine?.x, y: val } }));
+                              }
+                            }}
+                          />
+                          {hasMach && (
+                            <button
+                              className="btn icon-btn"
+                              style={{ padding: '0px 6px', fontSize: '16px', background: 'transparent', border: 'none', color: '#ff4d4f', cursor: 'pointer', lineHeight: 1 }}
+                              title="Clear Machine Coordinates"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (bIdx === activeBoardIndex && onClearMachine) {
+                                  onClearMachine(f.id);
+                                } else {
+                                  updateBoardFid(f.id, old => ({ ...old, machine: null, autoDetected: false }));
+                                }
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                      <td style={{ fontSize: '0.85em', color: hasMach ? '#3fb950' : '#8b949e', fontStyle: hasMach ? 'normal' : 'italic' }}>
+                        {hasMach && f.design
+                          ? `ΔX ${(f.machine.x - f.design.x >= 0 ? '+' : '')}${(f.machine.x - f.design.x).toFixed(3)}, ΔY ${(f.machine.y - f.design.y >= 0 ? '+' : '')}${(f.machine.y - f.design.y).toFixed(3)}${f.propagatedFromBoard1 ? ' (Auto)' : ''}`
+                          : 'Pending capture'}
+                      </td>
+                      <td>
+                        <button
+                          className="btn secondary"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (bIdx === activeBoardIndex && onClearOne) {
+                              onClearOne(f.id);
+                            } else {
+                              updateBoardFid(f.id, old => ({ ...old, machine: null, autoDetected: false }));
+                            }
+                          }}
+                        >
+                          Clear
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        );
+      })}
 
       <div className="flex-row" style={{ gap: 8 }}>
         <button className="btn" disabled={!ready2} onClick={onSolve2}>Solve (2-pt similarity)</button>

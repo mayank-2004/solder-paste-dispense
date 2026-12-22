@@ -140,13 +140,22 @@ export default function AutomatedDispensingPanel({
     }
     : { x: 0, y: 0 };
 
-  // Machine Configuration State
-  const [valveOnCmd, setValveOnCmd] = useState(firmwareCommands.dispenserOn);
-  const [valveOffCmd, setValveOffCmd] = useState(firmwareCommands.dispenserOff);
+  // Machine Configuration State (RAMPS 1.4 Servo D4: M3 S255 = ON, M5 = OFF)
+  const [valveOnCmd, setValveOnCmd] = useState(() => {
+    const v = localStorage.getItem('dispenser_valveOnCmd');
+    return (!v || v === 'M8') ? firmwareCommands.dispenserOn : v;
+  });
+  const [valveOffCmd, setValveOffCmd] = useState(() => {
+    const v = localStorage.getItem('dispenser_valveOffCmd');
+    return (!v || v === 'M9') ? firmwareCommands.dispenserOff : v;
+  });
   const [dispenseHeight, setDispenseHeight] = useState(0.5);
   const [safeTravelHeight, setSafeTravelHeight] = useState(5.0);
   const [viscosity, setViscosity] = useState('medium'); // low, medium, high
-  const [baseDwellTime, setBaseDwellTime] = useState(120);
+  const [baseDwellTime, setBaseDwellTime] = useState(() => {
+    const v = parseInt(localStorage.getItem('dispenser_baseDwellTime'), 10);
+    return Number.isFinite(v) && v >= 20 ? v : 250;
+  });
   const [beadAreaThreshold, setBeadAreaThreshold] = useState(2.0); // mm² — pads above this use bead mode
   const [beadFeedRate, setBeadFeedRate] = useState(500);           // mm/min while sweeping the bead
   const [localPressure, setLocalPressure] = useState(() => pressureSettings?.customPressure || 40);
@@ -167,12 +176,12 @@ export default function AutomatedDispensingPanel({
   const [boardCheckBusy, setBoardCheckBusy] = useState(false);
   const [boardConfirmed, setBoardConfirmed] = useState(false);
 
-  // Automatically check required checkboxes if fiducial detection was successfully applied
+  // Automatically check required checkboxes if fiducial detection was successfully applied.
+  // NOTE: Do NOT auto-enable purgeEnabled — firing the valve before moving to Pad 1 wastes paste on the PCB.
   useEffect(() => {
     if (applyXf) {
       setBoardConfirmed(true);
       setEnableDotVerification(true);
-      setPurgeEnabled(true);
     }
   }, [applyXf]);
 
@@ -247,8 +256,12 @@ export default function AutomatedDispensingPanel({
 
   // Soft axis limits — prevent moves outside machine travel envelope
   const [axisLimits, setAxisLimits] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('axisLimits') || 'null') || { maxX: 300, maxY: 300, maxZ: 50 }; }
-    catch { return { maxX: 300, maxY: 300, maxZ: 50 }; }
+    try {
+      const saved = JSON.parse(localStorage.getItem('axisLimits') || 'null');
+      return saved ? { minZ: -100, ...saved } : { maxX: 300, maxY: 300, maxZ: 50, minZ: -100 };
+    } catch {
+      return { maxX: 300, maxY: 300, maxZ: 50, minZ: -100 };
+    }
   });
 
   useEffect(() => { xfRef.current = xf; }, [xf]);
@@ -385,8 +398,13 @@ export default function AutomatedDispensingPanel({
         probedSurfaceZRef.current = parseFloat(prbMatch[3]);
       }
 
-      // 3. Handle ACKs (Marlin/GRBL sends 'ok')
-      if (line.trim().startsWith('ok')) {
+      // 3. Handle ACKs (Marlin/GRBL sends 'ok'; on GRBL error:xx log and unblock queue instead of hanging 30s)
+      const trimmedLine = line.trim();
+      if (trimmedLine.startsWith('ok')) {
+        const entry = ackQueue.current.shift();
+        if (entry) entry.ack();
+      } else if (/^error:/i.test(trimmedLine)) {
+        console.warn('[GRBL] Command error:', trimmedLine);
         const entry = ackQueue.current.shift();
         if (entry) entry.ack();
       }
@@ -551,11 +569,12 @@ export default function AutomatedDispensingPanel({
         let firstOut = null;
         if (activeSequence?.length > 0 && panelBoards?.length > 0) {
           for (const board of panelBoards) {
-            const xfm = applyXf ? board.xf : null;
+            const solvedBoardXf = (applyXf && board.xf && board.xf.type !== 'translation') ? board.xf : null;
+            const xfm = applyXf ? (solvedBoardXf || panelXf || board.xf) : null;
             for (const pad of activeSequence) {
-              let tp = xfm ? applyTransform(xfm, pad) : pad;
-              const px = tp.x - (toolOffset?.dx || 0);
-              const py = tp.y - (toolOffset?.dy || 0);
+              const tp = xfm ? applyTransform(xfm, pad) : pad;
+              const px = tp.x + (toolOffset?.dx || 0) + calibCorrection.x;
+              const py = tp.y + (toolOffset?.dy || 0) + calibCorrection.y;
               if (px < 0 || px > maxX || py < 0 || py > maxY) {
                 outCount++;
                 if (!firstOut) firstOut = `${pad.id || 'pad'} @ X${px.toFixed(1)}, Y${py.toFixed(1)}`;
@@ -648,7 +667,7 @@ export default function AutomatedDispensingPanel({
     }
     try {
       window.pauseSerialPolling = true;
-      await sendGcodeWait('M400');
+      await sendGcodeWait('G4 P0.001'); // GRBL planner sync barrier (replaces Marlin M400)
       setJobStage('loading');
     } catch (e) {
       toast.error("Connection failed: " + e.message);
@@ -699,38 +718,86 @@ export default function AutomatedDispensingPanel({
 
       await sendGcodeWait('G21'); // Set units to millimeters
       await sendGcodeWait('G90'); // Set to absolute positioning
+      await sendGcodeWait(firmwareCommands.dispenserOff); // Guarantee valve is OFF (M5) before any travel
+      if (valveOffCmd && valveOffCmd !== firmwareCommands.dispenserOff) {
+        await sendGcodeWait(valveOffCmd);
+      }
       await sendGcodeWait(`G1 Z${safeTravelHeight} F3000`); // Move to safe height
 
-      // ── Pre-job nozzle purge ────────────────────────────────────────
-      if (purgeEnabled) {
-        setJobStage('purging');
-        await purgeNozzle(purgeDurationMs, localPressure);
-        setJobStage('dispensing');
-      }
-
       const seq = activeSequence;
+
+      // Partition pads per board when the Gerber itself is already panelized (contains all boards' pads).
+      // For single-board Gerbers, each board replays the same seq shifted by (board.offsetX, board.offsetY).
+      const isGerberAlreadyPanelized = (() => {
+        if (panelBoards.length <= 1 || seq.length === 0) return false;
+        const offsets = panelBoards.map(b => ({ x: b.offsetX || 0, y: b.offsetY || 0 }));
+        const spanOx = Math.max(...offsets.map(o => o.x)) - Math.min(...offsets.map(o => o.x));
+        const spanOy = Math.max(...offsets.map(o => o.y)) - Math.min(...offsets.map(o => o.y));
+        const seqXs = seq.map(pt => pt.x);
+        const seqYs = seq.map(pt => pt.y);
+        const seqSpanX = Math.max(...seqXs) - Math.min(...seqXs);
+        const seqSpanY = Math.max(...seqYs) - Math.min(...seqYs);
+        return (spanOx > 5 && seqSpanX > spanOx * 0.9) || (spanOy > 5 && seqSpanY > spanOy * 0.9);
+      })();
+
+      const boardPadsMap = (() => {
+        if (!isGerberAlreadyPanelized) {
+          return panelBoards.map(() => seq);
+        }
+        // Compute each board's fiducial centroid (or offset-shifted Board 1 centroid) in panel design space
+        const fidCentroid = (b) => {
+          const valid = (b.fiducials || []).filter(f => f.design);
+          if (valid.length === 0) return null;
+          return {
+            x: valid.reduce((s, f) => s + f.design.x, 0) / valid.length,
+            y: valid.reduce((s, f) => s + f.design.y, 0) / valid.length,
+          };
+        };
+        const baseCentroid = fidCentroid(panelBoards[0]) || {
+          x: seq.reduce((s, p) => s + p.x, 0) / seq.length,
+          y: seq.reduce((s, p) => s + p.y, 0) / seq.length,
+        };
+        const centroids = panelBoards.map(b => fidCentroid(b) || {
+          x: baseCentroid.x + (b.offsetX || 0),
+          y: baseCentroid.y + (b.offsetY || 0),
+        });
+        const buckets = panelBoards.map(() => []);
+        for (const pt of seq) {
+          let bestIdx = 0;
+          let bestDist = Infinity;
+          for (let bIdx = 0; bIdx < centroids.length; bIdx++) {
+            const dx = pt.x - centroids[bIdx].x;
+            const dy = pt.y - centroids[bIdx].y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < bestDist) {
+              bestDist = d2;
+              bestIdx = bIdx;
+            }
+          }
+          buckets[bestIdx].push(pt);
+        }
+        return buckets;
+      })();
 
       // ── Z-axis surface probe ─────────────────────────────────────────
       if (enableSurfaceProbe) {
         setJobStage('probing');
         // Move to first pad's machine position for a representative surface reading
-        if (seq.length > 0 && panelBoards.length > 0) {
+        const firstBoardSeq = boardPadsMap[0] || seq;
+        if (firstBoardSeq.length > 0 && panelBoards.length > 0) {
           const firstBoard = panelBoards[0];
           const firstXf = applyXf ? firstBoard.xf : null;
-          const fp = seq[0];
-          let probeTarget = null;
-          if (panelXf && firstBoard.offsetX != null) {
-            const ps = { x: fp.x + firstBoard.offsetX, y: fp.y + firstBoard.offsetY };
-            probeTarget = applyTransform(panelXf, ps);
-            if (firstXf && firstXf !== panelXf) probeTarget = applyTransform(firstXf, probeTarget);
-          } else if (firstXf) {
-            probeTarget = applyTransform(firstXf, fp);
-          }
+          const fp = firstBoardSeq[0];
+          const designPt = isGerberAlreadyPanelized || firstBoard.offsetX == null
+            ? fp
+            : { x: fp.x + firstBoard.offsetX, y: fp.y + firstBoard.offsetY };
+          const activeXf = (firstXf && firstXf.type !== 'translation') ? firstXf : (panelXf || firstXf);
+          const probeTarget = activeXf ? applyTransform(activeXf, designPt) : null;
           if (probeTarget) {
-            const cx = probeTarget.x - (toolOffset?.dx || 0) + calibCorrection.x;
-            const cy = probeTarget.y - (toolOffset?.dy || 0) + calibCorrection.y;
+            const cx = probeTarget.x + (toolOffset?.dx || 0) + calibCorrection.x;
+            const cy = probeTarget.y + (toolOffset?.dy || 0) + calibCorrection.y;
             await sendGcodeWait(`G1 X${cx.toFixed(3)} Y${cy.toFixed(3)} F4000`);
-            await sendGcodeWait('M400');
+            await sendGcodeWait('G4 P0.001');
             await new Promise(r => setTimeout(r, 300));
           }
         }
@@ -742,7 +809,9 @@ export default function AutomatedDispensingPanel({
         }
         setJobStage('dispensing');
       }
-      const totalPoints = seq.length * panelBoards.length;
+      const totalPoints = isGerberAlreadyPanelized
+        ? boardPadsMap.reduce((s, b) => s + b.length, 0)
+        : seq.length * panelBoards.length;
       let globalPointCount = 0;
 
       setJobProgress({ current: 0, total: totalPoints });
@@ -759,7 +828,8 @@ export default function AutomatedDispensingPanel({
         const realBIdx = reverseBoardOrder ? (panelBoards.length - 1 - bIdx) : bIdx;
         setCurrentBoardIdx(realBIdx);
         const board = orderedPanelBoards[bIdx];
-        let transform = applyXf ? board.xf : null;
+        const solvedBoardXf = (applyXf && board.xf && board.xf.type !== 'translation') ? board.xf : null;
+        let transform = applyXf ? (solvedBoardXf || panelXf || board.xf) : null;
 
         if (applyXf && !transform) {
           throw new Error(`Board "${board.name}" has no alignment transform (xf) calculated! Please solve its fiducials first.`);
@@ -778,15 +848,9 @@ export default function AutomatedDispensingPanel({
             if (!isJobRunningRef.current) throw new Error("Job Aborted");
             const expectedMachine = applyTransform(transform, f.design);
             await sendGcodeWait(`G1 Z${safeTravelHeight} F3000`);
-            // M204 T sets the travel (non-printing) acceleration limit.
-            // Capping it at 500 mm/s² here prevents the stepper from jerking
-            // when jumping to a new fiducial position from a standstill.
-            await sendGcodeWait(firmwareCommands.setAccel(500) || '; M204 T500');
             const fidTravelSpeed = speedSettings?.travelSpeed || 2000;
             await sendGcodeWait(`G1 X${expectedMachine.x.toFixed(3)} Y${expectedMachine.y.toFixed(3)} F${fidTravelSpeed}`);
-            // Restore higher travel accel for dispensing moves
-            await sendGcodeWait(firmwareCommands.setAccel(1000) || '; M204 T1000');
-            await sendGcodeWait('M400');
+            await sendGcodeWait('G4 P0.001');
             await new Promise(r => setTimeout(r, 800));
 
             if (window.__SNAP_FIDUCIAL_MACHINE_COORD__) {
@@ -841,7 +905,8 @@ export default function AutomatedDispensingPanel({
           }
         }
 
-        for (let i = 0; i < seq.length; i++) {
+        const boardSeq = boardPadsMap[realBIdx] || seq;
+        for (let i = 0; i < boardSeq.length; i++) {
           if (!isJobRunningRef.current) throw new Error("Job Aborted");
           if (safetyManager?.hasCriticalFault) throw new Error("Safety Halt Activated");
 
@@ -851,20 +916,18 @@ export default function AutomatedDispensingPanel({
 
           if (globalPointCount <= startFromPad) continue;
 
-          let p = seq[i];
-
+          let p = boardSeq[i];
           let tp = null;
-          if (panelXf && board.offsetX != null) {
-            // Global panel transform: shift pad into panel space first, then apply T_panel
-            const panelSpacePt = { x: p.x + board.offsetX, y: p.y + board.offsetY };
-            tp = applyTransform(panelXf, panelSpacePt);
-            // Optional per-board local correction on top (if transform != panelXf)
-            if (transform && transform !== panelXf) tp = applyTransform(transform, tp);
-            await sendGcodeWait(`G1 X${(tp.x + calibCorrection.x).toFixed(3)} Y${(tp.y + calibCorrection.y).toFixed(3)} F${speedSettings.travelSpeed ?? 3000}`);
-            p = { ...p, x: tp.x, y: tp.y };
-          } else if (transform) {
-            tp = applyTransform(transform, p);
-            await sendGcodeWait(`G1 X${(tp.x + calibCorrection.x).toFixed(3)} Y${(tp.y + calibCorrection.y).toFixed(3)} F${speedSettings.travelSpeed ?? 3000}`);
+          let designPt = p;
+
+          // Pick a single Design -> Machine transform (never apply panelXf and board.xf sequentially).
+          const effectiveXf = transform;
+
+          if (effectiveXf) {
+            designPt = (!isGerberAlreadyPanelized && board.offsetX != null)
+              ? { x: p.x + board.offsetX, y: p.y + board.offsetY }
+              : p;
+            tp = applyTransform(effectiveXf, designPt);
             p = { ...p, x: tp.x, y: tp.y };
           } else {
             // No transform: align manually using the effective origin
@@ -873,18 +936,34 @@ export default function AutomatedDispensingPanel({
             p = { ...p, x: p.x - ox, y: p.y - oy };
           }
 
-          // ─── APPLY CALIBRATION CORRECTION (same as "Move Camera Here") ──────
-          const finalX = p.x + calibCorrection.x;
-          const finalY = p.y + calibCorrection.y;
+          // ─── APPLY TOOL OFFSET (Camera → Nozzle) & CALIBRATION CORRECTION ──────
+          const finalX = p.x + (toolOffset?.dx || 0) + calibCorrection.x;
+          const finalY = p.y + (toolOffset?.dy || 0) + calibCorrection.y;
 
-          // Soft axis limits guard — abort job if this pad is outside travel envelope
+          // Soft axis limits guard — abort job BEFORE moving if this pad is outside travel envelope
           const zWork = dispenseHeight + getZOffsetForPoint(finalX, finalY);
           assertInBounds(finalX, finalY, zWork, `pad ${globalPointCount}`);
 
+          console.log(
+            `[Dispense] ${board.name} Pad ${globalPointCount}/${totalPoints}: ` +
+            `design(${designPt.x.toFixed(3)},${designPt.y.toFixed(3)}) -> ` +
+            `cam(${p.x.toFixed(3)},${p.y.toFixed(3)}) + ` +
+            `tool(${(toolOffset?.dx || 0).toFixed(3)},${(toolOffset?.dy || 0).toFixed(3)}) + ` +
+            `calib(${calibCorrection.x.toFixed(3)},${calibCorrection.y.toFixed(3)}) => ` +
+            `X${finalX.toFixed(3)} Y${finalY.toFixed(3)} Z${zWork.toFixed(3)} ` +
+            `[xf:${effectiveXf?.type || 'none'}, panelized:${isGerberAlreadyPanelized}]`
+          );
+
+          if (effectiveXf) {
+            await sendGcodeWait(`G1 X${finalX.toFixed(3)} Y${finalY.toFixed(3)} F${speedSettings.travelSpeed ?? 3000}`);
+          }
+
           const pressure = dispensingSequencer.calculatePadPressure(p, { customPressure: localPressure });
-          const configDwell = pressureSettings.customDwellTime || baseDwellTime;
+          const padArea = dispensingSequencer.calculatePadArea(p);
+          const configDwell = baseDwellTime || pressureSettings.customDwellTime || 250;
           const dwell = dispensingSequencer.calculateDwellTime(p, { customDwellTime: configDwell });
           const dispenseMode = dispensingSequencer.selectDispenseMode(p, { beadAreaThreshold });
+          console.log(`[Dispense] Pad ${globalPointCount}: area=${padArea.toFixed(2)}mm² mode=${dispenseMode.mode} dwell=${dwell}ms (base=${configDwell}ms)`);
 
           const padVolUl = pasteSummary?.annotated?.[globalPointCount - 1]?.paste?.volUl ?? 0;
           setCurrentPadInfo({
@@ -920,6 +999,7 @@ export default function AutomatedDispensingPanel({
               feedXY: speedSettings.travelSpeed ?? 3000,
               feedZ: speedSettings.dispenseSpeed ?? 300,
               feedBead: beadFeedRate,
+              preFlowMs: 0,
               valveOnCmd,
               valveOffCmd,
             });
@@ -936,8 +1016,8 @@ export default function AutomatedDispensingPanel({
             });
           }
           for (const c of cmds) {
-            const g4Ms = c.match(/^G4\s+P(\d+)/i)?.[1];
-            await sendGcodeWait(c, g4Ms ? parseInt(g4Ms) + 5000 : 30000);
+            const g4Sec = c.match(/^G4\s+P([\d.]+)/i)?.[1];
+            await sendGcodeWait(c, g4Sec ? Math.ceil(parseFloat(g4Sec) * 1000) + 5000 : 30000);
           }
 
           nozzleMaintenance.recordDispense();
@@ -947,7 +1027,7 @@ export default function AutomatedDispensingPanel({
           if (enableDotVerification && tp) {
             // Move camera back over the just-dispensed pad
             await sendGcodeWait(`G1 X${(tp.x + calibCorrection.x).toFixed(3)} Y${(tp.y + calibCorrection.y).toFixed(3)} F${speedSettings.travelSpeed ?? 3000}`);
-            await sendGcodeWait('M400');
+            await sendGcodeWait('G4 P0.001');
             await new Promise(r => setTimeout(r, 400)); // settle
             setDotCheckResults(prev => [...prev, { padIndex: globalPointCount, passed: true, diameter_mm: 0, confidence: 0, skipped: true }]);
           }
@@ -960,7 +1040,7 @@ export default function AutomatedDispensingPanel({
 
       await sendGcodeWait(`G1 Z${safeTravelHeight} F3000`); // Move to safe height
       await sendGcodeWait('G1 X0 Y0 F5000'); // Move to home position
-      await sendGcodeWait('M400'); // Wait for all moves to complete
+      await sendGcodeWait('G4 P0.001'); // Wait for all moves to complete
 
       const jobDurationMs = Date.now() - (jobStartTimeRef.current || Date.now());
       setDotCheckResults(prev => {
@@ -1093,9 +1173,9 @@ export default function AutomatedDispensingPanel({
     setIsPurging(true);
     try {
       await sendGcodeWait(valveOnCmd);
-      await sendGcodeWait(`G4 P${Math.round(durationMs)}`, durationMs + 5000);
+      await sendGcodeWait(`G4 P${(Math.max(0, durationMs) / 1000).toFixed(3)}`, durationMs + 5000);
       await sendGcodeWait(valveOffCmd);
-      await sendGcodeWait('M400');
+      await sendGcodeWait('G4 P0.001');
     } finally {
       setIsPurging(false);
     }
@@ -1119,7 +1199,10 @@ export default function AutomatedDispensingPanel({
       if (window.serial?.halt) {
         await window.serial.halt();
       }
-      await window.serial.writeLine('M9');         // GRBL: Coolant OFF → D8 LOW → 983A valve CLOSE
+      await window.serial.writeLine(firmwareCommands.dispenserOff); // GRBL: Servo D4 LOW → 983A valve CLOSE (M5)
+      if (valveOffCmd && valveOffCmd !== firmwareCommands.dispenserOff) {
+        await window.serial.writeLine(valveOffCmd);
+      }
       await window.serial.writeLine('G1 Z10 F3000');
     } catch (e) { }
     setJobStage('idle');
@@ -1172,10 +1255,11 @@ export default function AutomatedDispensingPanel({
   // ── Soft axis limits ─────────────────────────────────────────────────────
   const assertInBounds = (x, y, z, label = '') => {
     const { maxX, maxY, maxZ } = axisLimits;
+    const minZ = axisLimits.minZ ?? -maxZ;
     const errs = [];
     if (x != null && (x < 0 || x > maxX)) errs.push(`X${x.toFixed(3)} outside [0, ${maxX}]`);
     if (y != null && (y < 0 || y > maxY)) errs.push(`Y${y.toFixed(3)} outside [0, ${maxY}]`);
-    if (z != null && (z < 0 || z > maxZ)) errs.push(`Z${z.toFixed(3)} outside [0, ${maxZ}]`);
+    if (z != null && (z < minZ || z > maxZ)) errs.push(`Z${z.toFixed(3)} outside [${minZ}, ${maxZ}]`);
     if (errs.length) throw new Error(`Move out of bounds${label ? ` [${label}]` : ''}: ${errs.join(', ')}`);
   };
 
@@ -1281,13 +1365,41 @@ export default function AutomatedDispensingPanel({
                 </select>
               </label>
               <label>
-                Valve ON Cmd:
-                <input type="text" value={valveOnCmd} onChange={e => setValveOnCmd(e.target.value)} style={{ width: '100%', marginTop: '4px' }} />
+                Valve ON Cmd (Servo D4 = M3 S255):
+                <input type="text" value={valveOnCmd} onChange={e => { setValveOnCmd(e.target.value); localStorage.setItem('dispenser_valveOnCmd', e.target.value); }} style={{ width: '100%', marginTop: '4px' }} />
               </label>
               <label>
-                Valve OFF Cmd:
-                <input type="text" value={valveOffCmd} onChange={e => setValveOffCmd(e.target.value)} style={{ width: '100%', marginTop: '4px' }} />
+                Valve OFF Cmd (Servo D4 = M5):
+                <input type="text" value={valveOffCmd} onChange={e => { setValveOffCmd(e.target.value); localStorage.setItem('dispenser_valveOffCmd', e.target.value); }} style={{ width: '100%', marginTop: '4px' }} />
               </label>
+              <div style={{ gridColumn: '1 / -1', display: 'flex', gap: '8px', marginTop: '2px', marginBottom: '4px' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ background: '#238636', color: '#fff', fontSize: '0.82rem', padding: '6px 12px', borderRadius: '4px', cursor: 'pointer' }}
+                  onClick={async () => {
+                    const cmd = (valveOnCmd || 'M3 S255').trim();
+                    if (!window.serial?.writeLine) { toast.warning('Serial not connected'); return; }
+                    await window.serial.writeLine(cmd);
+                    toast.success(`Valve ON sent: ${cmd} — check 983A / Servo D4`);
+                  }}
+                >
+                  ⚡ Test Valve ON ({valveOnCmd || 'M3 S255'})
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ background: '#da3633', color: '#fff', fontSize: '0.82rem', padding: '6px 12px', borderRadius: '4px', cursor: 'pointer' }}
+                  onClick={async () => {
+                    const cmd = (valveOffCmd || 'M5').trim();
+                    if (!window.serial?.writeLine) { toast.warning('Serial not connected'); return; }
+                    await window.serial.writeLine(cmd);
+                    toast.info(`Valve OFF sent: ${cmd}`);
+                  }}
+                >
+                  ⏹ Test Valve OFF ({valveOffCmd || 'M5'})
+                </button>
+              </div>
               <label>
                 Dispense Z (mm):
                 <input type="number" step="0.1" value={dispenseHeight} onChange={e => setDispenseHeight(parseFloat(e.target.value))} style={{ width: '100%', marginTop: '4px' }} />
@@ -1298,7 +1410,7 @@ export default function AutomatedDispensingPanel({
               </label>
               <label style={{ gridColumn: '1 / -1' }}>
                 <span style={{ color: '#f85149', fontWeight: 600 }}>⬛ Axis Limits (mm)</span>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6, marginTop: 4 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 6, marginTop: 4 }}>
                   <label style={{ fontSize: '0.85em' }}>
                     Max X
                     <input type="number" step="10" min="10" value={axisLimits.maxX}
@@ -1312,17 +1424,35 @@ export default function AutomatedDispensingPanel({
                       style={{ width: '100%', marginTop: 2 }} />
                   </label>
                   <label style={{ fontSize: '0.85em' }}>
+                    Min Z
+                    <input type="number" step="5" max="0" value={axisLimits.minZ ?? -axisLimits.maxZ}
+                      onChange={e => setAxisLimits(l => ({ ...l, minZ: Number(e.target.value) }))}
+                      style={{ width: '100%', marginTop: 2 }} />
+                  </label>
+                  <label style={{ fontSize: '0.85em' }}>
                     Max Z
                     <input type="number" step="5" min="5" value={axisLimits.maxZ}
                       onChange={e => setAxisLimits(l => ({ ...l, maxZ: Number(e.target.value) }))}
                       style={{ width: '100%', marginTop: 2 }} />
                   </label>
                 </div>
-                <small style={{ color: '#8b949e' }}>Min is always 0. Pre-flight will fail if any pad exceeds these.</small>
+                <small style={{ color: '#8b949e' }}>X/Y min is 0; Z allows calibrated negative offsets down to Min Z.</small>
               </label>
               <label>
                 Base Dwell (ms):
-                <input type="number" step="10" value={baseDwellTime} onChange={e => setBaseDwellTime(Number(e.target.value))} style={{ width: '100%', marginTop: '4px' }} />
+                <input
+                  type="number"
+                  step="10"
+                  min="20"
+                  value={baseDwellTime}
+                  onChange={e => {
+                    const v = Math.max(20, Number(e.target.value) || 250);
+                    setBaseDwellTime(v);
+                    localStorage.setItem('dispenser_baseDwellTime', String(v));
+                  }}
+                  style={{ width: '100%', marginTop: '4px' }}
+                />
+                <small style={{ color: '#888' }}>For 1.0 mm² pad; scales by pad area (min 120 ms, max 6× base)</small>
               </label>
               <label>
                 Dispense Pressure (PSI):

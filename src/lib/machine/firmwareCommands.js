@@ -10,12 +10,12 @@ export const firmwareCommands = {
     resume: "~",
     reset: "\x18",
     
-    // Tools (Paste Dispenser — 983A pneumatic glue dispenser on ESP32 pin D8)
-    // ESP32 GRBL maps the Coolant Enable output to GPIO pin D8.
-    // M8 → Coolant ON  → D8 goes HIGH → 983A solenoid valve OPENS  → air pressure applied → paste dispensed
-    // M9 → Coolant OFF → D8 goes LOW  → 983A solenoid valve CLOSES → air cut off
-    dispenserOn: "M8",
-    dispenserOff: "M9",
+    // Tools (Paste Dispenser — 983A pneumatic dispenser on RAMPS 1.4 Servo pin D4)
+    // GRBL maps Spindle PWM output to Servo D4:
+    // M3 S255 → Servo D4 HIGH → 983A solenoid valve OPENS  → air pressure applied → paste dispensed
+    // M5      → Servo D4 LOW  → 983A solenoid valve CLOSES → air cut off
+    dispenserOn: "M3 S255",
+    dispenserOff: "M5",
     
     // Tools (Flux System)
     // GRBL Command & Pin Mapping (Arduino Nano - ATmega328P):

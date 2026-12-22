@@ -472,9 +472,9 @@ export default function BedCalibrationPanel({
   const probeOnePoint = useCallback(async (ptName) => {
     const msPerStep = Math.ceil((stepSize / probeSpeed) * 60 * 1000) + 150;
 
-    // Confirm endstop open at start height
+    // Confirm endstop open at start height (GRBL '?' reports Pn: pins)
     setStatus(`[${ptName}] Checking sensor state at Z=${probeStartZ}…`);
-    await send('M119');
+    await send('?');
     const alreadyHit = await pollEndstop(700);
     if (alreadyHit) {
       setStatus(`⚠️ [${ptName}] Sensor already triggered at Z=${probeStartZ} — increase Start Z.`);
@@ -489,7 +489,7 @@ export default function BedCalibrationPanel({
       z = parseFloat((z - stepSize).toFixed(4));
       await send(`G1 Z${z} F${probeSpeed}`);
       await delay(msPerStep);
-      await send('M119');
+      await send('?');
       const hit = await pollEndstop(500);
       if (hit) {
         console.log(`✅ Contact at Z=${z} for ${ptName}`);

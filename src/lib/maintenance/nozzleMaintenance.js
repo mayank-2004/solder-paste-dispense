@@ -164,11 +164,11 @@ export class NozzleMaintenanceManager {
     gcode.push(`G0 X${cleaningPosition.x} Y${cleaningPosition.y}`);
     gcode.push(`G1 Z${cleaningPosition.z} F300`);
 
-    // Purge material
+    // Purge material (RAMPS 1.4 GRBL: M3 S255 Servo D4 ON / M5 OFF, G4 P in seconds)
     gcode.push(`; Purge ${purgeAmount}mm of material`);
-    gcode.push('M106 S255 ; Turn on purge valve');
-    gcode.push(`G4 P${purgeAmount * 1000 / (purgeSpeed / 60)} ; Purge time`);
-    gcode.push('M107 ; Turn off purge valve');
+    gcode.push('M3 S255 ; Turn on purge valve');
+    gcode.push(`G4 P${((purgeAmount / (purgeSpeed / 60))).toFixed(3)} ; Purge time`);
+    gcode.push('M5 ; Turn off purge valve');
 
     // Wipe pattern
     if (wipePattern === 'linear') {

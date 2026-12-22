@@ -626,7 +626,7 @@ export default function App() {
           const ox = parseFloat((i * stepX).toFixed(4));
           const oy = parseFloat((j * stepY).toFixed(4));
           const defaultXf = { type: 'translation', a: 1, b: 0, c: 0, d: 1, tx: ox, ty: oy };
-          const label = dimY > 1 ? `Board R${j + 1}C${i + 1}` : `Board ${i + 1}`;
+          const label = `Board ${bid}`;
           boards.push({ id: bid++, name: label, offsetX: ox, offsetY: oy, fiducials: makeBoardFiducials(ox, oy), xf: defaultXf });
         }
       }
@@ -2504,11 +2504,12 @@ export default function App() {
                   maintenanceManager.recordDispense();
                   fluxManager.recordDispense();
 
-                  // Auto-start extraction
-                  if (window.serial && fumeStatus !== 'RUNNING') {
-                    window.serial.writeLine('M3');
+                  // NOTE: Do NOT send 'M3' here — on RAMPS 1.4, M3 drives Servo pin D4,
+                  // which is wired to the 983A solder paste dispenser valve!
+                  // Sending M3 on Proceed opened the valve before reaching Pad 1.
+                  if (fumeStatus !== 'RUNNING') {
                     setFumeStatus('RUNNING');
-                    fumeExtraction.logEvent('Job started: Auto-started fume extraction.');
+                    fumeExtraction.logEvent('Job started: Fume extraction marked active (M3 skipped — D4 is dispenser valve).');
                   }
                 }}
                 onDownloadGCode={(gcode) => {

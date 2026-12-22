@@ -131,16 +131,16 @@ export class SafePathPlanner {
         gcode.push(`G1 X${target.x.toFixed(3)} Y${target.y.toFixed(3)} Z${target.z !== undefined ? target.z.toFixed(3) : segment.end.z.toFixed(3)} F${speed}`);
       });
 
-      // Dispense
-      gcode.push('M42 P4 S255 ; Valve ON');
-      gcode.push('G4 P120 ; Dwell 120ms');
-      gcode.push('M42 P4 S0 ; Valve OFF');
+      // Dispense (RAMPS 1.4 GRBL: M3 S255 Servo D4 ON / M5 OFF, G4 P in seconds)
+      gcode.push('M3 S255 ; Valve ON');
+      gcode.push('G4 P0.120 ; Dwell 120ms');
+      gcode.push('M5 ; Valve OFF');
       gcode.push('');
     });
 
     gcode.push(`G1 Z${this.safeHeight} F600 ; Lift before home`);
     gcode.push(`${firmwareCommands.home} ; Return home`);
-    gcode.push('M84 ; Disable steppers');
+    gcode.push('; Job complete (GRBL steppers idle per $1)');
 
     return gcode.join('\n');
   }

@@ -311,8 +311,8 @@ export default function CameraPanel({
   const [autoDetecting, setAutoDetecting] = useState(false);
   // Single-board fiducial propagation mode: detect only Board 1's fiducials with camera,
   // then mathematically compute & populate machine coordinates for all other boards in panelBoards.
-  const [singleBoardFiducialMode, setSingleBoardFiducialMode] = useState(false);
-  const singleBoardModeRef = useRef(false);
+  const [singleBoardFiducialMode, setSingleBoardFiducialMode] = useState(true);
+  const singleBoardModeRef = useRef(true);
   useEffect(() => { singleBoardModeRef.current = singleBoardFiducialMode; }, [singleBoardFiducialMode]);
 
   /**
@@ -1185,13 +1185,14 @@ export default function CameraPanel({
       // How many slots already have a machine coord from camera snapping?
       const snapCount = newFiducials.filter(f => f.machine && f.autoDetected).length;
 
-      // Check if any filled slot is close enough to overwrite
-      const nearbyIdx = newFiducials.findIndex(f =>
+      // Prefer the currently armed fiducial slot if it is empty; otherwise check nearby or first empty
+      const armedBoardIdx = armedId ? newFiducials.findIndex(f => f.id === armedId && !f.machine) : -1;
+      const nearbyIdx = armedBoardIdx >= 0 ? -1 : newFiducials.findIndex(f =>
         f.machine && Math.hypot(f.machine.x - estimatedWorld.x, f.machine.y - estimatedWorld.y) < OVERWRITE_RADIUS_MM
       );
 
-      // Use nearby slot if found, otherwise use the first empty slot
-      const targetFidIdx = nearbyIdx >= 0 ? nearbyIdx : newFiducials.findIndex(f => !f.machine);
+      // Use armed slot, or nearby slot if found, otherwise use the first empty slot
+      const targetFidIdx = armedBoardIdx >= 0 ? armedBoardIdx : (nearbyIdx >= 0 ? nearbyIdx : newFiducials.findIndex(f => !f.machine));
       const effectiveSnapCount = nearbyIdx >= 0 ? newFiducials.slice(0, nearbyIdx).filter(f => f.machine && f.autoDetected).length : snapCount;
 
       // Pick the Gerber design coordinate by sequential index — avoids cross-space distance comparisons
@@ -1253,12 +1254,24 @@ export default function CameraPanel({
 
     if (changedBoards && setPBoards) {
       if (singleBoardModeRef.current && activeBIdx === 0 && nextBoards.length > 1) {
-        const { boards: propBoards, propagatedCount } = propagateBoard1ToPanel(nextBoards);
-        setPBoards(propBoards);
-        if (propagatedCount > 0) {
-          toast.success(`Board 1 solved — auto-filled ${propagatedCount} fiducials across all ${propBoards.length} boards!`);
-          savedFidId = null; // All boards are now filled; disarm instead of advancing to Board 2
+        const board0WithDesign = (nextBoards[0]?.fiducials || []).filter(f => f.design);
+        const board0Done = board0WithDesign.length >= 2 && board0WithDesign.every(f => f.machine);
+        if (board0Done) {
+          const { boards: propBoards, propagatedCount } = propagateBoard1ToPanel(nextBoards);
+          setPBoards(propBoards);
+          savedFidId = null; // All boards are now filled; do NOT advance to Board 2
           cProps.onAdvanceArmedFid?.(null);
+          // Stop continuous detection cleanly so machine does not move further
+          if (pythonPollRef.current) { clearInterval(pythonPollRef.current); pythonPollRef.current = null; }
+          if (detectionIntervalRef.current) { clearInterval(detectionIntervalRef.current); }
+          setDetectionInterval(null);
+          fetch(`${pythonUrlRef.current}/api/stop_detect`, { method: 'POST' }).catch(() => { });
+          servoStateRef.current = { phase: 'idle', lockedAt: null };
+          if (propagatedCount > 0) {
+            toast.success(`Board 1 complete — auto-filled ${propagatedCount} fiducials across all ${propBoards.length} boards!`);
+          }
+        } else {
+          setPBoards(nextBoards);
         }
       } else {
         setPBoards(nextBoards);

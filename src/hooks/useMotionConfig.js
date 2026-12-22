@@ -70,11 +70,9 @@ export function useMotionConfig() {
       const feedrateMin = targetSpeed * 60;
       
       if (writeSerial) {
-        // Send feedrate update
+        // Send feedrate & GRBL acceleration settings ($120, $121, $122)
         writeSerial(`F${feedrateMin}`);
-        // Send Acceleration Update (Assuming M204 format or GRBL standard)
-        // M204 P[accel] T[travel_accel]
-        writeSerial(`M204 P${profile.accel} T${profile.accel}`);
+        writeSerial(`$120=${profile.accel}\n$121=${profile.accel}\n$122=${profile.accel}`);
         // Log activation
         console.log(`[Motion] Activated ${profileId.toUpperCase()} profile. Speed: ${targetSpeed}mm/s, Accel: ${profile.accel}`);
       }

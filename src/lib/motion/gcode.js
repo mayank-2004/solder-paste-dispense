@@ -83,17 +83,18 @@ function fmt(n) {
 export function dispensePoint({
   x, y,
   zWork = 0.5,
-  zSafe = 5,
-  feedXY = 1500,
-  feedZ = 500,
+  zSafe = 2,
+  feedXY = 6000,
+  feedZ = 800,
   dwellMs = 0,
   valveOnCmd = 'M3 S255', // RAMPS 1.4 GRBL: Servo D4 HIGH → 983A valve OPEN
   valveOffCmd = 'M5',     // RAMPS 1.4 GRBL: Servo D4 LOW  → 983A valve CLOSE
   axisMap = defaultAxisMap
 }) {
   const cmds = [];
-  // Move to location at safe height
-  cmds.push(...moveAbs({ x, y, z: zSafe, feed: feedXY }, axisMap));
+  const zHop = zWork + 1.5; // Low 1.5mm clearance hop between bare-PCB pads (fast!)
+  // Move to location at low hop height
+  cmds.push(...moveAbs({ x, y, z: zHop, feed: feedXY }, axisMap));
 
   // Move down to work height
   cmds.push(...moveAbs({ z: zWork, feed: feedZ }, axisMap));
@@ -107,56 +108,100 @@ export function dispensePoint({
   // Valve OFF
   cmds.push(valveOffCmd);
 
-  // Retract to safe height
-  cmds.push(...moveAbs({ z: zSafe, feed: feedZ }, axisMap));
+  // Retract only 1.5mm above dispense height (not full 10mm) before next pad
+  cmds.push(...moveAbs({ z: zHop, feed: feedZ }, axisMap));
 
   return cmds;
 }
 
 /**
- * Dispense a continuous paste bead along the pad's longer axis.
- * Valve opens at the start position, machine moves to the end while dispensing, then valve closes.
+ * Dispense solder paste across a large pad using a serpentine grid of discrete dots
+ * sized to the pad area and active nozzle diameter.
  *
- * @param {string} beadAxis - 'X' or 'Y' — the axis to travel along
- * @param {number} beadLength - full length of the bead in mm (use pad.height or pad.width)
- * @param {number} feedBead - feed rate while dispensing (mm/min) — slower = more paste
+ * @param {string} beadAxis - 'X' or 'Y' — the longer axis of the pad
+ * @param {number} beadLength - full pad length along beadAxis (mm)
+ * @param {number} beadWidth - full pad width perpendicular to beadAxis (mm)
+ * @param {number} nozzleDia - active nozzle inner diameter (mm), controls dot spacing & edge margin
+ * @param {number} dwellMs - valve-ON duration per dot (ms)
  */
 export function dispenseBead({
   x, y,
   beadLength,
+  beadWidth = 0,
   beadAxis = 'Y',
+  nozzleDia = 0.4,
+  dwellMs = 200,
   zWork = 0.5,
-  zSafe = 5,
-  feedXY = 1500,
-  feedZ = 500,
-  feedBead = 500,
-  preFlowMs = 0,
+  zSafe = 2,
+  feedXY = 6000,
+  feedZ = 800,
   valveOnCmd = 'M3 S255', // RAMPS 1.4 GRBL: Servo D4 HIGH → 983A valve OPEN
   valveOffCmd = 'M5',     // RAMPS 1.4 GRBL: Servo D4 LOW  → 983A valve CLOSE
   axisMap = defaultAxisMap
 }) {
   const cmds = [];
-  const half = beadLength / 2;
+  const nd = Math.max(0.1, Number(nozzleDia) || 0.4);
+  const dotDwell = Math.max(0, Number(dwellMs) || 200);
+  const zHop = zWork + 1.5; // Low 1.5mm hop between dots & pads (bare PCB, fast!)
 
-  const startX = beadAxis === 'X' ? x - half : x;
-  const startY = beadAxis === 'Y' ? y - half : y;
-  const endX   = beadAxis === 'X' ? x + half : x;
-  const endY   = beadAxis === 'Y' ? y + half : y;
+  // Keep dots slightly inside the pad boundary so paste doesn't spill off edges
+  const endMargin = Math.min(nd * 0.5, beadLength * 0.15);
+  const halfLen = Math.max(0.1, (beadLength / 2) - endMargin);
+  const usableLen = halfLen * 2;
+  const usableWidth = Math.max(0, beadWidth - nd);
 
-  // Travel to bead start at safe height
-  cmds.push(...moveAbs({ x: startX, y: startY, z: zSafe, feed: feedXY }, axisMap));
-  // Lower to work height
-  cmds.push(...moveAbs({ z: zWork, feed: feedZ }, axisMap));
-  // Valve ON
-  cmds.push(valveOnCmd);
-  // Brief pre-flow dwell so air pressure builds before sweeping
-  if (preFlowMs > 0) cmds.push(...dwell(preFlowMs));
-  // Sweep to bead end with valve open
-  cmds.push(...moveAbs({ x: endX, y: endY, feed: feedBead }, axisMap));
-  // Valve OFF
-  cmds.push(valveOffCmd);
-  // Retract to safe height
-  cmds.push(...moveAbs({ z: zSafe, feed: feedZ }, axisMap));
+  // Dot center-to-center spacing scaled to nozzle diameter (accounts for paste spread)
+  const dotSpacing = Math.max(0.3, nd * 1.4);
+
+  const cols = beadWidth > nd ? Math.max(1, Math.floor(usableWidth / dotSpacing) + 1) : 1;
+  const rows = usableLen > dotSpacing ? Math.max(1, Math.floor(usableLen / dotSpacing) + 1) : 1;
+
+  const crossOffsets = [];
+  if (cols === 1) {
+    crossOffsets.push(0);
+  } else {
+    const stepC = usableWidth / (cols - 1);
+    const startC = -usableWidth / 2;
+    for (let c = 0; c < cols; c++) crossOffsets.push(startC + c * stepC);
+  }
+
+  const alongOffsets = [];
+  if (rows === 1) {
+    alongOffsets.push(0);
+  } else {
+    const stepR = usableLen / (rows - 1);
+    const startR = -halfLen;
+    for (let r = 0; r < rows; r++) alongOffsets.push(startR + r * stepR);
+  }
+
+  const ptFor = (along, cross) => beadAxis === 'X'
+    ? { x: x + along, y: y + cross }
+    : { x: x + cross, y: y + along };
+
+  let isFirst = true;
+  for (let c = 0; c < crossOffsets.length; c++) {
+    const cross = crossOffsets[c];
+    const forward = c % 2 === 0; // serpentine order minimizes travel
+    const rList = forward ? alongOffsets : [...alongOffsets].reverse();
+
+    for (let r = 0; r < rList.length; r++) {
+      const pt = ptFor(rList[r], cross);
+      if (isFirst) {
+        cmds.push(...moveAbs({ x: pt.x, y: pt.y, z: zHop, feed: feedXY }, axisMap));
+        isFirst = false;
+      } else {
+        cmds.push(...moveAbs({ z: zHop, feed: feedZ }, axisMap));
+        cmds.push(...moveAbs({ x: pt.x, y: pt.y, feed: feedXY }, axisMap));
+      }
+      cmds.push(...moveAbs({ z: zWork, feed: feedZ }, axisMap));
+      cmds.push(valveOnCmd);
+      if (dotDwell > 0) cmds.push(...dwell(dotDwell));
+      cmds.push(valveOffCmd);
+    }
+  }
+
+  // Retract only 1.5mm above dispense height after last dot
+  cmds.push(...moveAbs({ z: zHop, feed: feedZ }, axisMap));
 
   return cmds;
 }

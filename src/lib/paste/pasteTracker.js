@@ -17,7 +17,7 @@
  * Mirrors the logic in PasteVisualizer and App.jsx overlay.
  */
 export function dotCountForPad(pad, nozzleDia) {
-  const nd = nozzleDia || 0.6;
+  const nd = nozzleDia || 0.4;
   const w = pad.width || 0;
   const h = pad.height || 0;
 

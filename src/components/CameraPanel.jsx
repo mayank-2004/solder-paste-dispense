@@ -325,10 +325,32 @@ export default function CameraPanel({
     const solved0 = (board0?.fiducials || []).filter(f => f.design && f.machine);
     if (solved0.length < 2) return { boards, propagatedCount: 0 };
 
-    const T0 = solved0.length >= 3
-      ? fitAffine(solved0.map(f => f.design), solved0.map(f => f.machine))
-      : fitSimilarity(solved0.map(f => f.design), solved0.map(f => f.machine));
+    const dPts0 = solved0.map(f => f.design);
+    const mPts0 = solved0.map(f => f.machine);
+    let T0 = solved0.length >= 3
+      ? fitAffine(dPts0, mPts0)
+      : fitSimilarity(dPts0, mPts0);
     if (!T0) return { boards, propagatedCount: 0 };
+
+    // For 2-point similarity fits on FR4 PCBs, lock scale to 1.0 (pure rigid rotation + translation).
+    // Allowing free scale from two close Board 1 fiducials amplifies tiny ~0.08mm capture noise
+    // into visible offset drift on Board 2..10.
+    if (T0.type === 'similarity' && Math.abs((T0.scale ?? 1) - 1) > 0.0005 && Math.abs((T0.scale ?? 1) - 1) < 0.03) {
+      const cdx = dPts0.reduce((s, p) => s + p.x, 0) / dPts0.length;
+      const cdy = dPts0.reduce((s, p) => s + p.y, 0) / dPts0.length;
+      const cmx = mPts0.reduce((s, p) => s + p.x, 0) / mPts0.length;
+      const cmy = mPts0.reduce((s, p) => s + p.y, 0) / mPts0.length;
+      const cos = Math.cos(T0.theta || 0);
+      const sin = Math.sin(T0.theta || 0);
+      T0 = {
+        ...T0,
+        a: cos, b: -sin, c: sin, d: cos,
+        scale: 1,
+        tx: cmx - (cos * cdx - sin * cdy),
+        ty: cmy - (sin * cdx + cos * cdy),
+      };
+      console.log(`[PanelPropagate] Locked 2-pt transform to rigid scale=1.0 (theta=${((T0.theta || 0) * 180 / Math.PI).toFixed(3)}°)`);
+    }
 
     let propagatedCount = 0;
     const updated = boards.map((b, idx) => {
@@ -345,13 +367,9 @@ export default function CameraPanel({
           confidence: 0.95,
         };
       });
-      const solvedB = newFids.filter(f => f.design && f.machine);
-      const boardXf = solvedB.length >= 3
-        ? fitAffine(solvedB.map(f => f.design), solvedB.map(f => f.machine))
-        : solvedB.length === 2
-          ? fitSimilarity(solvedB.map(f => f.design), solvedB.map(f => f.machine))
-          : T0;
-      return { ...b, fiducials: newFids, xf: boardXf };
+      // Reuse the exact rigid Board 1 transform T0 for extrapolated boards
+      // (avoid re-fitting rounded coordinates which can introduce minor drift).
+      return { ...b, fiducials: newFids, xf: T0 };
     });
 
     return { boards: updated, propagatedCount };

@@ -115,7 +115,7 @@ export default function AutomatedDispensingPanel({
   const [jobMode, setJobMode] = useState('single'); // 'single' or 'batch'
   const [dynamicPanelCorrection, setDynamicPanelCorrection] = useState(true); // Default to ON if panelized
 
-  const [nozzleDia, setNozzleDia] = useState(() => parseFloat(localStorage.getItem('nozzleDia') || '0.6'));
+  const [nozzleDia, setNozzleDia] = useState(() => parseFloat(localStorage.getItem('nozzleDia') || '0.4'));
   const [pasteStock, setPasteStock] = useState(() => PasteStore.getStock());
   const [pasteSummary, setPasteSummary] = useState(null);
 
@@ -130,13 +130,20 @@ export default function AutomatedDispensingPanel({
   // Live Calibration Correction — accumulated from user's 'Capture True Center' actions
   // Each entry: { predicted: {x,y}, actual: {x,y}, delta: {x,y} }
   const [calibCaptures, setCalibCaptures] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('calibCaptures') || '[]'); } catch { return []; }
+    try {
+      const saved = JSON.parse(localStorage.getItem('calibCaptures') || '[]');
+      // Drop any bogus capture > 15 mm (e.g. accidentally captured while machine was parked at 0,0)
+      return Array.isArray(saved)
+        ? saved.filter(c => c?.delta && Math.hypot(c.delta.x || 0, c.delta.y || 0) <= 15)
+        : [];
+    } catch { return []; }
   });
-  // Averaged correction vector applied to every pad
-  const calibCorrection = calibCaptures.length > 0
+  // Averaged correction vector applied to every pad (ignoring any stale capture > 15 mm)
+  const validCalibCaptures = calibCaptures.filter(c => c?.delta && Math.hypot(c.delta.x || 0, c.delta.y || 0) <= 15);
+  const calibCorrection = validCalibCaptures.length > 0
     ? {
-      x: calibCaptures.reduce((s, c) => s + c.delta.x, 0) / calibCaptures.length,
-      y: calibCaptures.reduce((s, c) => s + c.delta.y, 0) / calibCaptures.length,
+      x: validCalibCaptures.reduce((s, c) => s + c.delta.x, 0) / validCalibCaptures.length,
+      y: validCalibCaptures.reduce((s, c) => s + c.delta.y, 0) / validCalibCaptures.length,
     }
     : { x: 0, y: 0 };
 
@@ -150,7 +157,7 @@ export default function AutomatedDispensingPanel({
     return (!v || v === 'M9') ? firmwareCommands.dispenserOff : v;
   });
   const [dispenseHeight, setDispenseHeight] = useState(0.5);
-  const [safeTravelHeight, setSafeTravelHeight] = useState(5.0);
+  const [safeTravelHeight, setSafeTravelHeight] = useState(2.0);
   const [viscosity, setViscosity] = useState('medium'); // low, medium, high
   const [baseDwellTime, setBaseDwellTime] = useState(() => {
     const v = parseInt(localStorage.getItem('dispenser_baseDwellTime'), 10);
@@ -176,12 +183,12 @@ export default function AutomatedDispensingPanel({
   const [boardCheckBusy, setBoardCheckBusy] = useState(false);
   const [boardConfirmed, setBoardConfirmed] = useState(false);
 
-  // Automatically check required checkboxes if fiducial detection was successfully applied.
-  // NOTE: Do NOT auto-enable purgeEnabled — firing the valve before moving to Pad 1 wastes paste on the PCB.
+  // Automatically confirm board when fiducial detection was successfully applied.
+  // NOTE: Do NOT auto-enable purgeEnabled or enableDotVerification —
+  // firing the valve before Pad 1 wastes paste, and post-dispense camera moves slow down every pad.
   useEffect(() => {
     if (applyXf) {
       setBoardConfirmed(true);
-      setEnableDotVerification(true);
     }
   }, [applyXf]);
 
@@ -218,19 +225,19 @@ export default function AutomatedDispensingPanel({
       // Type 3 Fine — lower viscosity, moderate pressure, larger standoff
       setBaseDwellTime(100);
       setDispenseHeight(0.25);
-      setSafeTravelHeight(5.0);
+      setSafeTravelHeight(2.0);
       setLocalPressure(35);
     } else if (viscosity === 'high') {
       // Type 5 / No-Clean — highest viscosity, more pressure, smallest standoff
       setBaseDwellTime(300);
       setDispenseHeight(0.15);
-      setSafeTravelHeight(5.0);
+      setSafeTravelHeight(2.0);
       setLocalPressure(50);
     } else {
       // Type 4 Standard — typical solder paste defaults
       setBaseDwellTime(200);
       setDispenseHeight(0.20);
-      setSafeTravelHeight(5.0);
+      setSafeTravelHeight(2.0);
       setLocalPressure(40);
     }
   }, [viscosity]);
@@ -563,21 +570,51 @@ export default function AutomatedDispensingPanel({
           : `Tip status is ${tipManager.status} — please verify in Tip Management panel`,
       }] : []),
       (() => {
-        // Check every transformed pad position against axis limits
+        // Check every transformed pad position against axis limits (matching runDispenseLoop)
         const { maxX, maxY } = axisLimits;
         let outCount = 0;
         let firstOut = null;
+        let hasAnySolvedXf = false;
         if (activeSequence?.length > 0 && panelBoards?.length > 0) {
-          for (const board of panelBoards) {
-            const solvedBoardXf = (applyXf && board.xf && board.xf.type !== 'translation') ? board.xf : null;
-            const xfm = applyXf ? (solvedBoardXf || panelXf || board.xf) : null;
+          const offsets = panelBoards.map(b => ({ x: b.offsetX || 0, y: b.offsetY || 0 }));
+          const spanOx = Math.max(...offsets.map(o => o.x)) - Math.min(...offsets.map(o => o.x));
+          const spanOy = Math.max(...offsets.map(o => o.y)) - Math.min(...offsets.map(o => o.y));
+          const seqXs = activeSequence.map(pt => pt.x);
+          const seqYs = activeSequence.map(pt => pt.y);
+          const seqSpanX = Math.max(...seqXs) - Math.min(...seqXs);
+          const seqSpanY = Math.max(...seqYs) - Math.min(...seqYs);
+          const alreadyPanelized = panelBoards.length > 1 && (
+            (spanOx > 5 && seqSpanX > spanOx * 0.9) || (spanOy > 5 && seqSpanY > spanOy * 0.9)
+          );
+
+          const board = panelBoards[0];
+          const isExtrapolated = (board.fiducials || []).some(f => f.propagatedFromBoard1);
+          const solvedBoardXf = (applyXf && board.xf && board.xf.type !== 'translation') ? board.xf : null;
+          const xfm = applyXf ? (isExtrapolated && panelXf ? panelXf : (solvedBoardXf || panelXf || board.xf)) : null;
+          hasAnySolvedXf = Boolean(panelXf || solvedBoardXf);
+
+          // For already-panelized Gerbers, check each pad once (no 10× duplicate replay)
+          const boardsToCheck = alreadyPanelized ? [board] : panelBoards;
+          for (const b of boardsToCheck) {
+            const bExtrap = (b.fiducials || []).some(f => f.propagatedFromBoard1);
+            const bSolved = (applyXf && b.xf && b.xf.type !== 'translation') ? b.xf : null;
+            const bXfm = applyXf ? (bExtrap && panelXf ? panelXf : (bSolved || panelXf || b.xf)) : xfm;
             for (const pad of activeSequence) {
-              const tp = xfm ? applyTransform(xfm, pad) : pad;
+              const designPt = (!alreadyPanelized && b.offsetX != null)
+                ? { x: pad.x + b.offsetX, y: pad.y + b.offsetY }
+                : pad;
+              const tp = bXfm ? applyTransform(bXfm, designPt) : designPt;
               const px = tp.x + (toolOffset?.dx || 0) + calibCorrection.x;
               const py = tp.y + (toolOffset?.dy || 0) + calibCorrection.y;
               if (px < 0 || px > maxX || py < 0 || py > maxY) {
                 outCount++;
-                if (!firstOut) firstOut = `${pad.id || 'pad'} @ X${px.toFixed(1)}, Y${py.toFixed(1)}`;
+                if (!firstOut) {
+                  firstOut = `${pad.id || 'pad'} @ X${px.toFixed(1)}, Y${py.toFixed(1)} ` +
+                    `[design(${designPt.x.toFixed(1)},${designPt.y.toFixed(1)}) -> ` +
+                    `xf:${bXfm?.type || 'none'}(${tp.x.toFixed(1)},${tp.y.toFixed(1)}) + ` +
+                    `tool(${(toolOffset?.dx || 0).toFixed(1)},${(toolOffset?.dy || 0).toFixed(1)}) + ` +
+                    `calib(${calibCorrection.x.toFixed(1)},${calibCorrection.y.toFixed(1)})]`;
+                }
               }
             }
           }
@@ -589,7 +626,9 @@ export default function AutomatedDispensingPanel({
           passed: outCount === 0,
           detail: outCount === 0
             ? `All pads within X[0–${maxX}] Y[0–${maxY}] mm`
-            : `${outCount} pad(s) out of bounds — first: ${firstOut}. Check transform or increase axis limits in Settings.`,
+            : !hasAnySolvedXf
+              ? `No fiducial transform solved yet — capture fiducials first (first raw pad: ${firstOut}).`
+              : `${outCount} pad(s) out of bounds — first: ${firstOut}. Check transform or increase axis limits in Settings.`,
         };
       })(),
     ];
@@ -828,8 +867,13 @@ export default function AutomatedDispensingPanel({
         const realBIdx = reverseBoardOrder ? (panelBoards.length - 1 - bIdx) : bIdx;
         setCurrentBoardIdx(realBIdx);
         const board = orderedPanelBoards[bIdx];
+        const isExtrapolatedBoard = (board.fiducials || []).some(f => f.propagatedFromBoard1);
         const solvedBoardXf = (applyXf && board.xf && board.xf.type !== 'translation') ? board.xf : null;
-        let transform = applyXf ? (solvedBoardXf || panelXf || board.xf) : null;
+        // For auto-filled boards (propagated from Board 1), prefer the full-panel rail transform (panelXf)
+        // when available — rail fiducials span a much longer baseline, eliminating rotation/scale drift.
+        let transform = applyXf
+          ? (isExtrapolatedBoard && panelXf ? panelXf : (solvedBoardXf || panelXf || board.xf))
+          : null;
 
         if (applyXf && !transform) {
           throw new Error(`Board "${board.name}" has no alignment transform (xf) calculated! Please solve its fiducials first.`);
@@ -954,10 +998,6 @@ export default function AutomatedDispensingPanel({
             `[xf:${effectiveXf?.type || 'none'}, panelized:${isGerberAlreadyPanelized}]`
           );
 
-          if (effectiveXf) {
-            await sendGcodeWait(`G1 X${finalX.toFixed(3)} Y${finalY.toFixed(3)} F${speedSettings.travelSpeed ?? 3000}`);
-          }
-
           const pressure = dispensingSequencer.calculatePadPressure(p, { customPressure: localPressure });
           const padArea = dispensingSequencer.calculatePadArea(p);
           const configDwell = baseDwellTime || pressureSettings.customDwellTime || 250;
@@ -990,16 +1030,21 @@ export default function AutomatedDispensingPanel({
 
           let cmds;
           if (dispenseMode.mode === 'bead') {
+            const singleDotDwell = dispensingSequencer.calculateDwellTime(
+              { width: nozzleDia, height: nozzleDia, shape: 'circle' },
+              { customDwellTime: configDwell }
+            );
             cmds = dispenseBead({
               x: finalX, y: finalY,
               beadLength: dispenseMode.length,
+              beadWidth: dispenseMode.width,
               beadAxis: dispenseMode.axis,
+              nozzleDia,
+              dwellMs: singleDotDwell,
               zWork,
               zSafe: safeTravelHeight,
-              feedXY: speedSettings.travelSpeed ?? 3000,
-              feedZ: speedSettings.dispenseSpeed ?? 300,
-              feedBead: beadFeedRate,
-              preFlowMs: 0,
+              feedXY: speedSettings.travelSpeed ?? 6000,
+              feedZ: speedSettings.dispenseSpeed ?? 800,
               valveOnCmd,
               valveOffCmd,
             });
@@ -1008,8 +1053,8 @@ export default function AutomatedDispensingPanel({
               x: finalX, y: finalY,
               zWork,
               zSafe: safeTravelHeight,
-              feedXY: speedSettings.travelSpeed ?? 3000,
-              feedZ: speedSettings.dispenseSpeed ?? 300,
+              feedXY: speedSettings.travelSpeed ?? 6000,
+              feedZ: speedSettings.dispenseSpeed ?? 800,
               dwellMs: dwell,
               valveOnCmd,
               valveOffCmd,
@@ -1452,7 +1497,7 @@ export default function AutomatedDispensingPanel({
                   }}
                   style={{ width: '100%', marginTop: '4px' }}
                 />
-                <small style={{ color: '#888' }}>For 1.0 mm² pad; scales by pad area (min 120 ms, max 6× base)</small>
+                <small style={{ color: '#888' }}>Scales by pad area + 150 ms pneumatic lag (min 200 ms)</small>
               </label>
               <label>
                 Dispense Pressure (PSI):
@@ -1934,11 +1979,17 @@ export default function AutomatedDispensingPanel({
                   // So correction = actual - predicted
                   const deltaX = machinePosition.x - (machineCoord.x + calibCorrection.x);
                   const deltaY = machinePosition.y - (machineCoord.y + calibCorrection.y);
+                  const newDeltaX = deltaX + calibCorrection.x;
+                  const newDeltaY = deltaY + calibCorrection.y;
+                  const mag = Math.hypot(newDeltaX, newDeltaY);
+                  if (mag > 15) {
+                    return toast.warning(`Offset too large (${mag.toFixed(1)} mm) — jog close to the pad center before capturing!`);
+                  }
                   const newCapture = {
                     padIdx: previewPadIdx,
                     predicted: { x: machineCoord.x, y: machineCoord.y },
                     actual: { x: machinePosition.x, y: machinePosition.y },
-                    delta: { x: deltaX + calibCorrection.x, y: deltaY + calibCorrection.y },
+                    delta: { x: newDeltaX, y: newDeltaY },
                     timestamp: Date.now()
                   };
                   setCalibCaptures(prev => {

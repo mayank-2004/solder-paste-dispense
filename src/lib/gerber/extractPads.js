@@ -156,6 +156,8 @@ export function extractPadsMm(gerberText) {
   let curX = 0, curY = 0, currentD = null, currentAperture = null;
   let currentRefDes = null;
   let srState = null;
+  let inRegion = false;
+  let regionPts = [];
   const pads = [];
 
   for (const raw of tokens) {
@@ -168,6 +170,49 @@ export function extractPadsMm(gerberText) {
       continue;
     }
     if (t.startsWith('TD')) { currentRefDes = null; continue; }
+
+    // Region fill start (e.g. QFN/DFN exposed thermal pad on .GTP paste layer)
+    if (/^G36$/i.test(t)) {
+      inRegion = true;
+      regionPts = [];
+      continue;
+    }
+    // Region fill end → emit bounding-box pad at the region's geometric center
+    if (/^G37$/i.test(t)) {
+      if (inRegion && regionPts.length >= 3) {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const pt of regionPts) {
+          if (pt.x < minX) minX = pt.x;
+          if (pt.x > maxX) maxX = pt.x;
+          if (pt.y < minY) minY = pt.y;
+          if (pt.y > maxY) maxY = pt.y;
+        }
+        const w = maxX - minX;
+        const h = maxY - minY;
+        if (w > 0.05 && h > 0.05) {
+          const cx = (minX + maxX) / 2;
+          const cy = (minY + maxY) / 2;
+          pads.push({ x: cx, y: cy, width: w, height: h, shape: 'R', componentIdentifier: currentRefDes, isRegion: true });
+          if (srState) {
+            const { dimX, dimY, stepX, stepY } = srState;
+            for (let i = 0; i < dimX; i++) {
+              for (let j = 0; j < dimY; j++) {
+                if (i === 0 && j === 0) continue;
+                pads.push({
+                  x: cx + i * stepX, y: cy + j * stepY,
+                  width: w, height: h, shape: 'R',
+                  componentIdentifier: currentRefDes ? `${currentRefDes}_SR${i}_${j}` : null,
+                  isRegion: true,
+                });
+              }
+            }
+          }
+        }
+      }
+      inRegion = false;
+      regionPts = [];
+      continue;
+    }
 
     const sr = t.match(/%SR(?:X(\d+))?(?:Y(\d+))?(?:I([\d.-]+))?(?:J([\d.-]+))?\*%/i);
     if (sr) {
@@ -192,6 +237,10 @@ export function extractPadsMm(gerberText) {
 
     if (/[XY]/i.test(t)) {
       const { x, y } = parseXY(t, { x: curX, y: curY });
+      if (inRegion) {
+        regionPts.push({ x, y });
+        curX = x; curY = y; continue;
+      }
       if (currentD === 2 || currentD == null) { curX = x; curY = y; continue; }
       if (currentD === 1) { curX = x; curY = y; continue; }
       if (currentD === 3) {
@@ -315,6 +364,8 @@ export function extractPadsWithPanel(gerberText) {
 
   let curX = 0, curY = 0, currentD = null, currentAperture = null;
   let currentRefDes = null, srState = null, detectedPanel = null;
+  let inRegion = false, regionPts = [];
+  let regionPadCount = 0;
   const basePads = [];
   const srPads = [];
 
@@ -323,6 +374,45 @@ export function extractPadsWithPanel(gerberText) {
     if (!t || /^G0?4/i.test(t)) continue;
     if (t.startsWith('TO.C')) { const parts = t.split(','); if (parts.length >= 2) currentRefDes = parts[1]; continue; }
     if (t.startsWith('TD')) { currentRefDes = null; continue; }
+
+    // Region fill start/end (e.g. QFN/DFN exposed thermal pad on .GTP paste layer)
+    if (/^G36$/i.test(t)) { inRegion = true; regionPts = []; continue; }
+    if (/^G37$/i.test(t)) {
+      if (inRegion && regionPts.length >= 3) {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const pt of regionPts) {
+          if (pt.x < minX) minX = pt.x;
+          if (pt.x > maxX) maxX = pt.x;
+          if (pt.y < minY) minY = pt.y;
+          if (pt.y > maxY) maxY = pt.y;
+        }
+        const w = maxX - minX;
+        const h = maxY - minY;
+        if (w > 0.05 && h > 0.05) {
+          const cx = (minX + maxX) / 2;
+          const cy = (minY + maxY) / 2;
+          basePads.push({ x: cx, y: cy, width: w, height: h, shape: 'R', componentIdentifier: currentRefDes, isRegion: true });
+          regionPadCount++;
+          if (srState) {
+            const { dimX, dimY, stepX, stepY } = srState;
+            for (let i = 0; i < dimX; i++) {
+              for (let j = 0; j < dimY; j++) {
+                if (i === 0 && j === 0) continue;
+                srPads.push({
+                  x: cx + i * stepX, y: cy + j * stepY,
+                  width: w, height: h, shape: 'R',
+                  componentIdentifier: currentRefDes ? `${currentRefDes}_SR${i}_${j}` : null,
+                  isRegion: true,
+                });
+              }
+            }
+          }
+        }
+      }
+      inRegion = false;
+      regionPts = [];
+      continue;
+    }
 
     const sr = t.match(/%SR(?:X(\d+))?(?:Y(\d+))?(?:I([\d.-]+))?(?:J([\d.-]+))?\*%/i);
     if (sr) {
@@ -341,6 +431,7 @@ export function extractPadsWithPanel(gerberText) {
 
     if (/[XY]/i.test(t)) {
       const { x, y } = parseXY(t, { x: curX, y: curY });
+      if (inRegion) { regionPts.push({ x, y }); curX = x; curY = y; continue; }
       if (currentD === 2 || currentD == null) { curX = x; curY = y; continue; }
       if (currentD === 1) { curX = x; curY = y; continue; }
       if (currentD === 3) {
@@ -364,6 +455,10 @@ export function extractPadsWithPanel(gerberText) {
   const conv = pads => units === 'in'
     ? pads.map(p => ({ ...p, x:p.x*IN2MM, y:p.y*IN2MM, width:p.width*IN2MM, height:p.height*IN2MM }))
     : pads;
+
+  if (regionPadCount > 0) {
+    console.log(`[Gerber] Extracted ${regionPadCount} G36/G37 region pad(s) (e.g. exposed thermal pads)`);
+  }
 
   return { pads: conv(basePads), allPads: conv([...basePads, ...srPads]), panel: detectedPanel };
 }

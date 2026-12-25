@@ -129,6 +129,38 @@ export function useGerberFiles() {
       if (parsedOutline) console.log(`PCB Board Size: ${parsedOutline.width}mm x ${parsedOutline.height}mm`);
     }
 
+    // Filter out non-component pads located on the left/right panel breakaway side rails.
+    // On panelized Gerbers, rail fiducials (R1, R2, ...) mark the inner edge of each side rail;
+    // any solder-paste aperture in the outer strip beyond a rail fiducial is a rail artifact, not a board pad.
+    if (detectedPanelGrid && detectedRailFiducials.length >= 2 && parsedPads.length > 0) {
+      const pMinX = parsedOutline ? parsedOutline.minX : Math.min(...parsedPads.map(p => p.x));
+      const pMaxX = parsedOutline ? (parsedOutline.maxX ?? (parsedOutline.minX + parsedOutline.width)) : Math.max(...parsedPads.map(p => p.x));
+      const midX = (pMinX + pMaxX) / 2;
+      const edgeBand = Math.min(20, (pMaxX - pMinX) * 0.2);
+
+      const leftRails = detectedRailFiducials.filter(r => r.x < midX && (r.x - pMinX) <= edgeBand);
+      const rightRails = detectedRailFiducials.filter(r => r.x > midX && (pMaxX - r.x) <= edgeBand);
+
+      const leftCutoff = leftRails.length > 0 ? Math.max(...leftRails.map(r => r.x)) + 1.5 : null;
+      const rightCutoff = rightRails.length > 0 ? Math.min(...rightRails.map(r => r.x)) - 1.5 : null;
+
+      if (leftCutoff !== null || rightCutoff !== null) {
+        const skipped = [];
+        parsedPads = parsedPads.filter(p => {
+          const onLeftRail = leftCutoff !== null && p.x <= leftCutoff;
+          const onRightRail = rightCutoff !== null && p.x >= rightCutoff;
+          if (onLeftRail || onRightRail) {
+            skipped.push(`(${p.x.toFixed(2)}, ${p.y.toFixed(2)})`);
+            return false;
+          }
+          return true;
+        });
+        if (skipped.length > 0) {
+          console.log(`✅ Skipped ${skipped.length} panel rail side pad(s): ${skipped.join(', ')}`);
+        }
+      }
+    }
+
     const origins = detectPcbOrigins(ls);
 
     // Commit local state

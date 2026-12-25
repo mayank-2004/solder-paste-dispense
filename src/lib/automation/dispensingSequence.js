@@ -309,22 +309,27 @@ export class DispensingSequencer {
   }
 
   /**
-   * Option A: Scale Dwell Time Mathematically Proportional to Pad Surface Area
+   * Scale Dwell Time Proportional to Pad Surface Area + Pneumatic Pressure-Lag Compensation.
+   *
+   * On a 983A pneumatic dispenser (especially with a 0.4mm needle), the first ~100-150ms
+   * after M3 S255 is spent building air pressure in the tubing/syringe before paste flows.
+   * Adding pressureLagMs ensures small pads (R3, L2, L3, D1, etc.) receive real extrusion
+   * time scaled to their actual area instead of starving during pressure buildup.
    */
   calculateDwellTime(pad, pressureSettings) {
     const area = this.calculatePadArea(pad);
     const baseDwell = pressureSettings.customDwellTime || 250;
+    const pressureLagMs = pressureSettings.pressureLagMs ?? 150;
 
     // Assume the UI "Base Dwell Time" targets a standardized 1.0 mm² pad size reference.
     const referenceAreaSqMm = 1.0;
 
-    // Scale linearly by pad surface area
-    let calculatedDwell = baseDwell * (area / referenceAreaSqMm);
+    // Total ON time = dead-time to start flowing + area-proportional extrusion time
+    let calculatedDwell = pressureLagMs + baseDwell * (area / referenceAreaSqMm);
 
-    // Pneumatic 983A floor: at least 120ms so solenoid/air pressure builds and paste flows.
-    // Upper cap allows larger dot pads to stay open proportionally longer.
-    calculatedDwell = Math.max(120, calculatedDwell);
-    calculatedDwell = Math.min(baseDwell * 6, calculatedDwell);
+    // Sensible pneumatic bounds for 983A + 0.4mm tip
+    calculatedDwell = Math.max(200, calculatedDwell);
+    calculatedDwell = Math.min(pressureLagMs + baseDwell * 6, calculatedDwell);
 
     return Math.round(calculatedDwell);
   }
@@ -352,6 +357,7 @@ export class DispensingSequencer {
     const h = pad.height || 0;
     const axis   = h >= w ? 'Y' : 'X';
     const length = axis === 'Y' ? h : w;
-    return { mode: 'bead', axis, length };
+    const width  = axis === 'Y' ? w : h;
+    return { mode: 'bead', axis, length, width };
   }
 }

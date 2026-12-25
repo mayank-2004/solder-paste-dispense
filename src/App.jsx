@@ -238,6 +238,7 @@ export default function App() {
 
   const [isHomed, setIsHomed] = useState(false);
   const [isJobRunning, setIsJobRunning] = useState(false);
+  const [isJobFinished, setIsJobFinished] = useState(false);
 
   // Lightweight homed signal — just marks position as known, no machine movement.
   // Used after job completion and manual G28 (vs handleHomingComplete which also auto-moves to PCB origin).
@@ -489,9 +490,9 @@ export default function App() {
   const [speedSettings, setSpeedSettings] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("speedSettings") || 'null');
-      return { travelSpeed: 6000, dispenseSpeed: 300, ...saved };
+      return { travelSpeed: 6000, dispenseSpeed: 800, ...saved };
     } catch {
-      return { travelSpeed: 6000, dispenseSpeed: 300 };
+      return { travelSpeed: 6000, dispenseSpeed: 800 };
     }
   });
 
@@ -1901,7 +1902,7 @@ export default function App() {
         hasFileLoaded={generatedPath !== null && generatedPath.segments && generatedPath.segments.length > 0}
         hasFiducialsSet={panelBoards && panelBoards.length > 0 && panelBoards[0].fiducials?.every(f => f.machine)}
         isJobRunning={isJobRunning}
-        jobStage={jobStatistics ? 'finished' : 'idle'}
+        jobStage={isJobFinished ? 'finished' : 'idle'}
       />
 
       {/* ── TOP HEADER BAR ─────────────────────────────────── */}
@@ -2501,6 +2502,7 @@ export default function App() {
                     return false;
                   }
                   setIsJobRunning(true);
+                  setIsJobFinished(false);
                   maintenanceManager.recordDispense();
                   fluxManager.recordDispense();
 
@@ -2522,6 +2524,7 @@ export default function App() {
                 }}
                 onJobComplete={() => {
                   setIsJobRunning(false);
+                  setIsJobFinished(true);
                   // Post-run extraction
                   if (window.serial && fumeStatus === 'RUNNING') {
                     setFumeStatus('POST-RUN');
